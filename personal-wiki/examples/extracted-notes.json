@@ -1,0 +1,13 @@
+[
+  {
+    "title": "LLM Wiki",
+    "core_conclusion": "A wiki keeps selected LLM insights reusable and traceable.",
+    "scenarios": "整理 ChatGPT、Claude、DeepSeek、Kimi 等对话中的高价值输出。",
+    "mechanism": "保存完整来源片段，再生成可链接的原子知识卡片。",
+    "caveats": "旧笔记更新必须先经过 review/commit，而不是静默覆盖。",
+    "related_topics": ["LLM Wiki"],
+    "source_excerpt": "selected LLM insights reusable and traceable",
+    "tags": ["ai/llm", "knowledge/wiki"],
+    "confidence": "high"
+  }
+]

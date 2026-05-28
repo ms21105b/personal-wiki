@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-wiki-agent"
+version = "0.1.0"
+description = "A local CLI that turns selected LLM chat fragments into an Obsidian LLM wiki."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "typer>=0.9",
+  "rich>=13",
+  "pydantic>=2",
+  "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+openai = [
+  "openai>=1",
+]
+embeddings = [
+  "sentence-transformers>=2",
+  "chromadb>=0.5",
+]
+quality = [
+  "pypinyin>=0.50",
+]
+all = [
+  "openai>=1",
+  "sentence-transformers>=2",
+  "chromadb>=0.5",
+  "pypinyin>=0.50",
+]
+dev = [
+  "pytest>=8",
+]
+
+[project.scripts]
+llm-wiki = "llm_wiki.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
