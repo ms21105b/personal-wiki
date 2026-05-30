@@ -8,7 +8,7 @@ from urllib import request
 from pydantic import TypeAdapter, ValidationError
 
 from llm_wiki.config import LlmConfig
-from llm_wiki.models import ExtractedNote
+from llm_wiki.models import CapturePack, ExtractedNote
 
 
 class Extractor(Protocol):
@@ -29,6 +29,16 @@ class OpenAIExtractor:
         else:
             content = self._extract_with_http(payload)
         return parse_extracted_notes(content)
+
+    def extract_capture(self, raw_text: str, rules: str) -> tuple[CapturePack, list[ExtractedNote]]:
+        if not self.config.api_key:
+            raise RuntimeError("API key not set. Run `llm-wiki config` or set OPENAI_API_KEY.")
+        payload = _capture_payload(self.config.model, raw_text, rules)
+        if _openai_sdk_available():
+            content = self._extract_with_sdk(payload)
+        else:
+            content = self._extract_with_http(payload)
+        return parse_capture_pack(content)
 
     def _extract_with_sdk(self, payload: dict) -> str:
         from openai import OpenAI
@@ -64,6 +74,35 @@ def _chat_payload(model: str, raw_text: str, rules: str) -> dict:
                     "Return a JSON array with objects containing title, core_conclusion, "
                     "scenarios, mechanism, caveats, related_topics, source_excerpt, "
                     "tags, and confidence.\n\n"
+                    f"{raw_text}"
+                ),
+            },
+        ],
+        "temperature": 0.2,
+    }
+
+
+def _capture_payload(model: str, raw_text: str, rules: str) -> dict:
+    return {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a wiki compiler. Follow these AGENTS.md rules:\n"
+                    f"{rules}\nReturn strict JSON only."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Compile this full conversation into one capture pack and at most "
+                    "three reusable atomic notes. Do not over-split. Return a JSON object "
+                    "with keys `pack` and `atomics`. `pack` must include title, one_sentence, "
+                    "structured_summary, reusable_points, do_not_split, follow_up_questions, "
+                    "topics, tags, and source_excerpt. `atomics` must be an array of objects "
+                    "containing title, core_conclusion, scenarios, mechanism, caveats, "
+                    "related_topics, source_excerpt, tags, and confidence.\n\n"
                     f"{raw_text}"
                 ),
             },
@@ -127,6 +166,10 @@ class JsonFileExtractor:
         with open(self.path) as handle:
             return parse_extracted_notes(handle.read())
 
+    def extract_capture(self, raw_text: str, rules: str) -> tuple[CapturePack, list[ExtractedNote]]:
+        with open(self.path) as handle:
+            return parse_capture_pack(handle.read())
+
 
 def parse_extracted_notes(content: str) -> list[ExtractedNote]:
     try:
@@ -134,6 +177,18 @@ def parse_extracted_notes(content: str) -> list[ExtractedNote]:
         return TypeAdapter(list[ExtractedNote]).validate_python(data)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise RuntimeError(f"LLM returned invalid JSON: {content}") from exc
+
+
+def parse_capture_pack(content: str) -> tuple[CapturePack, list[ExtractedNote]]:
+    try:
+        data = json.loads(_strip_code_fence(content))
+        if not isinstance(data, dict):
+            raise TypeError("capture output must be a JSON object")
+        pack = CapturePack.model_validate(data.get("pack", {}))
+        atomics = TypeAdapter(list[ExtractedNote]).validate_python(data.get("atomics", []))
+        return pack, atomics[:3]
+    except (json.JSONDecodeError, ValidationError, TypeError) as exc:
+        raise RuntimeError(f"LLM returned invalid capture pack JSON: {content}") from exc
 
 
 def _strip_code_fence(content: str) -> str:

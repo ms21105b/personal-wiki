@@ -24,6 +24,22 @@ def test_cli_help_lists_v1_commands() -> None:
     assert "doctor" in result.output
 
 
+def test_cli_no_args_enters_interactive_shell(monkeypatch) -> None:
+    calls: list[bool] = []
+
+    def fake_shell() -> None:
+        calls.append(True)
+        print("interactive shell started")
+
+    monkeypatch.setattr("llm_wiki.cli.run_interactive_shell", fake_shell)
+
+    result = runner.invoke(app, [])
+
+    assert result.exit_code == 0
+    assert calls == [True]
+    assert "interactive shell started" in result.output
+
+
 def test_cli_doctor_reports_readiness_without_printing_secret(tmp_path: Path) -> None:
     vault = tmp_path / "Vault"
     vault.mkdir()

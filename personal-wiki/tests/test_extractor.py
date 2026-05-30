@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from llm_wiki.config import LlmConfig
-from llm_wiki.extractor import OpenAIExtractor, parse_extracted_notes
+from llm_wiki.extractor import OpenAIExtractor, parse_capture_pack, parse_extracted_notes
 
 
 def test_parse_extracted_notes_accepts_json_code_fence() -> None:
@@ -27,6 +27,67 @@ def test_parse_extracted_notes_accepts_json_code_fence() -> None:
 
     assert len(notes) == 1
     assert notes[0].title == "LLM Wiki"
+
+
+def test_parse_extracted_notes_normalizes_deepseek_loose_field_types() -> None:
+    notes = parse_extracted_notes(
+        """[
+  {
+    "title": "MCP 模型上下文协议",
+    "core_conclusion": "MCP enables agents to connect external resources.",
+    "scenarios": "Connecting files, databases, GitHub, browsers, and knowledge bases.",
+    "mechanism": "It provides a standardized protocol interface.",
+    "caveats": "Requires both agent and tool support.",
+    "related_topics": "Skill, CLI, Agent protocols",
+    "source_excerpt": "MCP 是 Model Context Protocol。",
+    "tags": "agent/protocol, tool/integration",
+    "confidence": 0.95
+  }
+]"""
+    )
+
+    assert notes[0].related_topics == ["Skill", "CLI", "Agent protocols"]
+    assert notes[0].tags == ["agent/protocol", "tool/integration"]
+    assert notes[0].confidence == "high"
+
+
+def test_parse_capture_pack_normalizes_loose_atomic_text_fields() -> None:
+    pack, atomics = parse_capture_pack(
+        """{
+  "pack": {
+    "title": "LLM生成参数控制",
+    "one_sentence": "生成参数控制模型输出。",
+    "structured_summary": ["Temperature控制随机性。"],
+    "reusable_points": ["Stop Sequence防止伪造Observation。"],
+    "do_not_split": "这些参数常组合使用，拆分过细会失去上下文。",
+    "follow_up_questions": ["如何选择Temperature和Top P？"],
+    "topics": ["LLM/API使用"],
+    "tags": ["LLM/API", "generation/parameters"],
+    "source_excerpt": "P27 和 P28 讲的是控制模型如何说话。"
+  },
+  "atomics": [
+    {
+      "title": "Temperature与Top P控制随机性",
+      "core_conclusion": "二者共同控制输出随机性与可靠性。",
+      "scenarios": [
+        "Temperature=0用于数学题、代码生成。",
+        "Temperature=1~1.5用于创意写作。"
+      ],
+      "mechanism": ["Temperature重塑softmax概率分布。", "Top P裁剪候选token集。"],
+      "caveats": ["OpenAI建议只调整Temperature或Top P之一。"],
+      "related_topics": ["Softmax函数", "Nucleus Sampling"],
+      "source_excerpt": "Temperature ↓ → 更保守。",
+      "tags": ["LLM/generation", "sampling/methods"],
+      "confidence": "high"
+    }
+  ]
+}"""
+    )
+
+    assert pack.do_not_split == ["这些参数常组合使用，拆分过细会失去上下文。"]
+    assert atomics[0].scenarios == "Temperature=0用于数学题、代码生成。\nTemperature=1~1.5用于创意写作。"
+    assert atomics[0].mechanism == "Temperature重塑softmax概率分布。\nTop P裁剪候选token集。"
+    assert atomics[0].caveats == "OpenAI建议只调整Temperature或Top P之一。"
 
 
 def test_openai_extractor_rejects_missing_api_key_before_network_call() -> None:

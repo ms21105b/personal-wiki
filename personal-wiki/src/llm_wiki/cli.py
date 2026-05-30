@@ -13,11 +13,23 @@ from llm_wiki.config import default_config_dir, write_config
 from llm_wiki.doctor import REQUIRED_DEPENDENCIES, OPTIONAL_DEPENDENCIES, run_doctor
 from llm_wiki.extractor import JsonFileExtractor
 from llm_wiki.providers import get_provider_preset
+from llm_wiki.shell import run_interactive_shell
 from llm_wiki.vaults import default_vault_roots, discover_vaults
 from llm_wiki.workflow import LlmWikiApp
 
-app = typer.Typer(help="Organize selected LLM chat fragments into an Obsidian LLM wiki.")
+app = typer.Typer(
+    help="Organize selected LLM chat fragments into an Obsidian LLM wiki.",
+    invoke_without_command=True,
+    no_args_is_help=False,
+)
 console = Console()
+
+
+@app.callback()
+def root(ctx: typer.Context) -> None:
+    """Start the lightweight shell when no subcommand is provided."""
+    if ctx.invoked_subcommand is None:
+        run_interactive_shell()
 
 
 @app.command()

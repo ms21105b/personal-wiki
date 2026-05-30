@@ -11,7 +11,7 @@ from llm_wiki.config import default_config_dir, ensure_global_rules, load_config
 from llm_wiki.dedupe import DedupeEngine
 from llm_wiki.extractor import Extractor, OpenAIExtractor
 from llm_wiki.markdown import read_markdown, replace_frontmatter, write_markdown
-from llm_wiki.models import CommitResult, ExtractedNote, IngestResult, PendingNote
+from llm_wiki.models import CapturePack, CommitResult, ExtractedNote, IngestResult, MergeAction, PendingNote
 from llm_wiki.slug import unique_slug
 
 
@@ -29,15 +29,23 @@ class LlmWikiApp:
         platform: str,
         model: str,
         dry_run: bool = False,
+        capture_pack: bool = False,
+        merge_short: bool = False,
     ) -> IngestResult:
         vault_path = self._resolve_vault(vault)
         if len(raw_text.strip()) < 1:
             raise ValueError("Input is empty.")
 
         rules = load_rules(self.config_dir, vault_path)
-        notes = self.extractor.extract(raw_text, rules)
+        packs: list[CapturePack] = []
+        if capture_pack:
+            pack, notes = self._extract_capture(raw_text, rules)
+            packs = [pack]
+            notes = [self._limit_note_tags(note) for note in notes[:3]]
+        else:
+            notes = self.extractor.extract(raw_text, rules)
         if dry_run:
-            return IngestResult(written=False, notes=notes)
+            return IngestResult(written=False, notes=notes, packs=packs)
 
         self._ensure_tree(vault_path)
         ensure_global_rules(self.config_dir)
@@ -55,6 +63,23 @@ class LlmWikiApp:
         }
         source_body = f"# 来源 {source_id}\n\n## 原始片段\n{_quote_block(raw_text)}"
         write_markdown(source_path, source_meta, source_body)
+
+        if merge_short and not capture_pack:
+            action = self._merge_action(vault_path, notes, source_id)
+            if action is not None:
+                action_path = self._write_merge_action(vault_path, source_id, action)
+                self._write_base(vault_path)
+                return IngestResult(
+                    written=True,
+                    notes=notes,
+                    source_path=source_path,
+                    merge_actions=[action],
+                    merge_action_paths=[action_path],
+                )
+
+        pack_paths: list[Path] = []
+        for pack in packs:
+            pack_paths.append(self._write_pack(vault_path, source_id, platform, model, pack, len(notes)))
 
         existing_slugs = self._existing_slugs(vault_path)
         note_paths: list[Path] = []
@@ -80,27 +105,52 @@ class LlmWikiApp:
             write_markdown(note_path, metadata, self._atomic_body(note))
             note_paths.append(note_path)
         self._write_base(vault_path)
-        return IngestResult(written=True, notes=notes, source_path=source_path, note_paths=note_paths)
+        return IngestResult(
+            written=True,
+            notes=notes,
+            packs=packs,
+            source_path=source_path,
+            note_paths=note_paths,
+            pack_paths=pack_paths,
+        )
 
     def review(self, *, vault: Path | None) -> list[PendingNote]:
         vault_path = self._resolve_vault(vault)
-        inbox = vault_path / "AI Knowledge" / "_Inbox" / "Atomic"
-        if not inbox.exists():
-            return []
         pending: list[PendingNote] = []
-        paths = sorted(inbox.glob("*.md"), key=self._pending_sort_key)
+        paths = [
+            *sorted((vault_path / "AI Knowledge" / "_Inbox" / "Packs").glob("*.md"), key=self._pending_sort_key),
+            *sorted((vault_path / "AI Knowledge" / "_Inbox" / "Merges").glob("*.md"), key=self._pending_sort_key),
+            *sorted((vault_path / "AI Knowledge" / "_Inbox" / "Atomic").glob("*.md"), key=self._pending_sort_key),
+        ]
         for index, path in enumerate(paths, start=1):
             metadata, body = read_markdown(path)
             if metadata.get("review_state") != "pending":
                 continue
+            kind = str(metadata.get("type", "atomic-note"))
+            if kind == "capture-pack":
+                title = str(metadata.get("title", path.stem))
+                summary = _section_excerpt(body, "一句话结论")
+                tags = list(metadata.get("tags", []))
+                related = [f"[[Topics/{topic}]]" for topic in metadata.get("topics", [])]
+            elif kind == "merge-action":
+                title = f"Merge into {metadata.get('target_title', path.stem)}"
+                summary = _section_excerpt(body, "追加内容")
+                tags = []
+                related = [str(metadata.get("target_note", ""))]
+            else:
+                title = str(metadata.get("title", path.stem))
+                summary = _section_excerpt(body, "核心结论")
+                tags = list(metadata.get("tags", []))
+                related = list(metadata.get("related", []))
             pending.append(
                 PendingNote(
                     id=index,
                     path=path,
-                    title=str(metadata.get("title", path.stem)),
-                    summary=_section_excerpt(body, "核心结论"),
-                    tags=list(metadata.get("tags", [])),
-                    related=list(metadata.get("related", [])),
+                    title=title,
+                    summary=summary,
+                    kind=kind,
+                    tags=tags,
+                    related=related,
                     merge_candidates=list(metadata.get("merge_candidates", [])),
                 )
             )
@@ -133,6 +183,27 @@ class LlmWikiApp:
             if item.id not in selected_ids:
                 continue
             metadata, _ = read_markdown(item.path)
+            kind = str(metadata.get("type", "atomic-note"))
+            if kind == "capture-pack":
+                source = _source_path_from_link(vault_path, metadata.get("source_note"))
+                final_path = self._commit_pack(item.path, vault_path, metadata)
+                if final_path is not None:
+                    metadata, _ = read_markdown(final_path)
+                    committed_meta.append(metadata)
+                    committed_paths.append(final_path)
+                    if source is not None:
+                        source_paths.add(source)
+                continue
+            if kind == "merge-action":
+                target = self._apply_merge_action(item.path, vault_path, metadata)
+                if target is not None:
+                    committed_meta.append(metadata)
+                    committed_paths.append(target)
+                    source = _source_path_from_link(vault_path, metadata.get("source_note"))
+                    if source is not None:
+                        source_paths.add(source)
+                continue
+
             final_path = vault_path / "AI Knowledge" / "Atomic" / item.path.name
             if final_path.exists():
                 item.path.unlink(missing_ok=True)
@@ -178,12 +249,156 @@ class LlmWikiApp:
     def _ensure_tree(self, vault: Path) -> None:
         for rel in [
             "_Inbox/Atomic",
+            "_Inbox/Packs",
+            "_Inbox/Merges",
             "_Inbox/Sources",
             "Atomic",
+            "Packs",
             "Sources",
             "Topics",
         ]:
             (vault / "AI Knowledge" / rel).mkdir(parents=True, exist_ok=True)
+
+    def _extract_capture(self, raw_text: str, rules: str) -> tuple[CapturePack, list[ExtractedNote]]:
+        method = getattr(self.extractor, "extract_capture", None)
+        if callable(method):
+            return method(raw_text, rules)
+        notes = self.extractor.extract(raw_text, rules)
+        title = notes[0].related_topics[0] if notes and notes[0].related_topics else (notes[0].title if notes else "Capture Pack")
+        pack = CapturePack(
+            title=title,
+            one_sentence=notes[0].core_conclusion if notes else "整理后的对话内容。",
+            structured_summary=[note.core_conclusion for note in notes[:5]],
+            reusable_points=[note.title for note in notes[:3]],
+            do_not_split=[],
+            follow_up_questions=[],
+            topics=notes[0].related_topics if notes else [],
+            tags=notes[0].tags[:3] if notes else ["ai/llm"],
+            source_excerpt=notes[0].source_excerpt if notes else raw_text[:150],
+        )
+        return pack, notes
+
+    def _limit_note_tags(self, note: ExtractedNote) -> ExtractedNote:
+        data = note.model_dump()
+        data["tags"] = note.tags[:2]
+        return ExtractedNote.model_validate(data)
+
+    def _write_pack(
+        self,
+        vault: Path,
+        source_id: str,
+        platform: str,
+        model: str,
+        pack: CapturePack,
+        atomic_count: int,
+    ) -> Path:
+        slug = unique_slug(pack.title, self._existing_pack_slugs(vault))
+        path = vault / "AI Knowledge" / "_Inbox" / "Packs" / f"{slug}.md"
+        metadata = {
+            "title": pack.title,
+            "type": "capture-pack",
+            "source_platform": platform,
+            "source_model": model,
+            "source_note": f"[[_Inbox/Sources/{source_id}]]",
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "pending",
+            "tags": pack.tags[:3],
+            "topics": pack.topics,
+            "atomic_count": min(atomic_count, 3),
+        }
+        write_markdown(path, metadata, self._pack_body(pack))
+        return path
+
+    def _existing_pack_slugs(self, vault: Path) -> set[str]:
+        slugs: set[str] = set()
+        for root in ["_Inbox/Packs", "Packs"]:
+            folder = vault / "AI Knowledge" / root
+            if folder.exists():
+                slugs.update(path.stem for path in folder.glob("*.md"))
+        return slugs
+
+    def _pack_body(self, pack: CapturePack) -> str:
+        return "\n".join(
+            [
+                f"# {pack.title}",
+                "",
+                "## 一句话结论",
+                pack.one_sentence,
+                "",
+                "## 结构化摘要",
+                *_list_lines(pack.structured_summary),
+                "",
+                "## 可复用知识点",
+                *_list_lines(pack.reusable_points),
+                "",
+                "## 不拆分内容",
+                *_list_lines(pack.do_not_split),
+                "",
+                "## 后续可扩展问题",
+                *_list_lines(pack.follow_up_questions),
+                "",
+                "## 来源",
+                f"> {pack.source_excerpt[:150]}",
+                "",
+            ]
+        )
+
+    def _merge_action(self, vault: Path, notes: list[ExtractedNote], source_id: str) -> MergeAction | None:
+        if not notes:
+            return None
+        note = notes[0]
+        candidates = self._approved_merge_candidates(vault, note)
+        if len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        target_path = Path(str(candidate["path"]))
+        return MergeAction(
+            target_path=target_path,
+            target_title=str(candidate["title"]),
+            confidence="high" if float(candidate["similarity"]) >= self.config.similarity_threshold else "medium",
+            append_summary=note.core_conclusion,
+            source_excerpt=note.source_excerpt[:150],
+            source_note=f"[[_Inbox/Sources/{source_id}]]",
+        )
+
+    def _approved_merge_candidates(self, vault: Path, note: ExtractedNote) -> list[dict[str, object]]:
+        engine = DedupeEngine(
+            self.config.similarity_threshold,
+            store_dir=self.config_dir / "embeddings" / _safe_store_name(vault),
+        )
+        candidates = engine.find_candidates(note, self._approved_atomic_files(vault))
+        return [candidate for candidate in candidates if float(candidate.get("similarity", 0.0)) >= self.config.similarity_threshold]
+
+    def _approved_atomic_files(self, vault: Path) -> list[Path]:
+        folder = vault / "AI Knowledge" / "Atomic"
+        return sorted(folder.glob("*.md")) if folder.exists() else []
+
+    def _write_merge_action(self, vault: Path, source_id: str, action: MergeAction) -> Path:
+        path = vault / "AI Knowledge" / "_Inbox" / "Merges" / f"{source_id}-merge.md"
+        target_rel = _vault_relative(vault, action.target_path)
+        metadata = {
+            "title": f"Merge into {action.target_title}",
+            "type": "merge-action",
+            "review_state": "pending",
+            "target_title": action.target_title,
+            "target_path": target_rel,
+            "target_note": f"[[Atomic/{action.target_path.stem}]]",
+            "confidence": action.confidence,
+            "source_note": action.source_note,
+            "created": self._today(),
+            "updated": self._today(),
+        }
+        body = f"""# Merge into {action.target_title}
+
+## 追加内容
+{action.append_summary}
+
+## 来源摘录
+> {action.source_excerpt}
+"""
+        write_markdown(path, metadata, body)
+        return path
 
     def _today(self) -> str:
         return datetime.now().strftime("%Y-%m-%d")
@@ -228,6 +443,40 @@ class LlmWikiApp:
                 files.extend(sorted(folder.glob("*.md")))
         return files
 
+    def _commit_pack(self, pack_path: Path, vault: Path, metadata: dict[str, Any]) -> Path | None:
+        final_path = vault / "AI Knowledge" / "Packs" / pack_path.name
+        if final_path.exists():
+            pack_path.unlink(missing_ok=True)
+            return None
+        source_link = metadata.get("source_note")
+        source_id = _source_id_from_link(source_link)
+        updates: dict[str, Any] = {"review_state": "approved", "updated": self._today()}
+        if source_id:
+            updates["source_note"] = f"[[Sources/{source_id}]]"
+        replace_frontmatter(pack_path, updates)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(pack_path), str(final_path))
+        return final_path
+
+    def _apply_merge_action(self, action_path: Path, vault: Path, metadata: dict[str, Any]) -> Path | None:
+        target = vault / str(metadata.get("target_path", ""))
+        if not target.exists():
+            return None
+        _, body = read_markdown(action_path)
+        append_summary = _section_excerpt(body, "追加内容")
+        source_excerpt = _section_excerpt(body, "来源摘录").lstrip("> ").strip()
+        source_link = str(metadata.get("source_note", ""))
+        final_source_link = source_link
+        source_id = _source_id_from_link(source_link)
+        if source_id:
+            final_source_link = f"[[Sources/{source_id}]]"
+        target_meta, target_body = read_markdown(target)
+        item = f"{append_summary} 来源：{final_source_link}。摘录：{source_excerpt}"
+        target_body = _append_list_item_to_section(target_body, "补充与更新", item)
+        write_markdown(target, target_meta, target_body)
+        action_path.unlink(missing_ok=True)
+        return target
+
     def _pending_sort_key(self, path: Path) -> tuple[str, str]:
         metadata, _ = read_markdown(path)
         return str(metadata.get("source_note", "")), path.name
@@ -268,6 +517,11 @@ class LlmWikiApp:
 
     def _regenerate_topics(self, vault: Path) -> None:
         topic_map: dict[str, list[Path]] = {}
+        pack_topic_map: dict[str, list[Path]] = {}
+        for path in sorted((vault / "AI Knowledge" / "Packs").glob("*.md")):
+            metadata, _ = read_markdown(path)
+            for topic in metadata.get("topics", []):
+                pack_topic_map.setdefault(str(topic), []).append(path)
         for path in sorted((vault / "AI Knowledge" / "Atomic").glob("*.md")):
             metadata, _ = read_markdown(path)
             for related in metadata.get("related", []):
@@ -276,15 +530,31 @@ class LlmWikiApp:
                     topic_map.setdefault(topic, []).append(path)
         topics_dir = vault / "AI Knowledge" / "Topics"
         topics_dir.mkdir(parents=True, exist_ok=True)
-        for topic, note_paths in topic_map.items():
+        for topic in sorted(set(topic_map) | set(pack_topic_map)):
+            note_paths = topic_map.get(topic, [])
             body = [
                 f"# {topic}",
                 "",
                 "## 概述",
                 "由 LLM-Wiki 根据已批准原子卡片自动维护。",
                 "",
-                "## 相关卡片",
+                "## 推荐阅读顺序",
             ]
+            body.extend(f"- [[../Packs/{path.stem}]]" for path in pack_topic_map.get(topic, []))
+            body.extend(f"- [[../Atomic/{path.stem}]]" for path in note_paths)
+            body.extend(
+                [
+                    "",
+                    "## 相关整理包",
+                ]
+            )
+            body.extend(f"- [[../Packs/{path.stem}]]" for path in pack_topic_map.get(topic, []))
+            body.extend(
+                [
+                    "",
+                    "## 关键原子笔记",
+                ]
+            )
             body.extend(f"- [[../Atomic/{path.stem}]]" for path in note_paths)
             write_markdown(
                 topics_dir / f"{topic}.md",
@@ -326,6 +596,12 @@ class LlmWikiApp:
                     "type": "table",
                     "name": "Pending",
                     "filters": {"and": ['review_state == "pending"']},
+                    "order": ["file.name", "review_state", "source_model", "updated"],
+                },
+                {
+                    "type": "table",
+                    "name": "Pending Packs",
+                    "filters": {"and": ['type == "capture-pack"', 'review_state == "pending"']},
                     "order": ["file.name", "review_state", "source_model", "updated"],
                 },
                 {
@@ -396,6 +672,10 @@ def _append_list_item_to_section(body: str, heading: str, item: str) -> str:
     if line not in section:
         section = f"{section}\n{line}" if section else f"\n{line}"
     return f"{before}{marker}{section}\n{next_heading}".rstrip() + "\n"
+
+
+def _list_lines(items: list[str]) -> list[str]:
+    return [f"- {item}" for item in items] or ["- "]
 
 
 def _vault_relative(vault: Path, path: Path) -> str:
