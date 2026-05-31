@@ -105,6 +105,19 @@ def doctor() -> None:
         typer.echo(f"- {name}: {'ok' if result['dependencies'].get(name) else 'missing'}")
 
 
+@app.command("init-v4")
+def init_v4(
+    vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
+) -> None:
+    """Initialize the Karpathy-style V4 wiki tree."""
+    try:
+        root = LlmWikiApp().init_v4(vault=vault)
+    except Exception as exc:
+        console.print(str(exc), style="red")
+        raise typer.Exit(1) from exc
+    console.print(f"V4 wiki initialized at {root}")
+
+
 @app.command()
 def ingest(
     vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
@@ -121,6 +134,8 @@ def ingest(
         "--from-json",
         help="Use a strict JSON extracted-notes fixture instead of calling a live LLM.",
     ),
+    v4: bool = typer.Option(False, "--v4", help="Use the V4 Karpathy-style wiki workflow."),
+    short: bool = typer.Option(False, "--short", help="Treat input as a short V4 update."),
     as_json: bool = typer.Option(False, "--json", help="Output ingest result as machine-readable JSON."),
 ) -> None:
     """Paste a conversation fragment and write pending notes to _Inbox."""
@@ -132,13 +147,31 @@ def ingest(
         raw_text = _read_until_end()
     try:
         extractor = JsonFileExtractor(str(from_json)) if from_json else None
-        result = LlmWikiApp(extractor=extractor).ingest(
-            vault=vault,
-            raw_text=raw_text,
-            platform=platform,
-            model=model,
-            dry_run=dry_run,
-        )
+        wiki_app = LlmWikiApp(extractor=extractor)
+        if v4 and short:
+            result = wiki_app.ingest_v4_short(
+                vault=vault,
+                raw_text=raw_text,
+                platform=platform,
+                model=model,
+                dry_run=dry_run,
+            )
+        elif v4:
+            result = wiki_app.ingest_v4(
+                vault=vault,
+                raw_text=raw_text,
+                platform=platform,
+                model=model,
+                dry_run=dry_run,
+            )
+        else:
+            result = wiki_app.ingest(
+                vault=vault,
+                raw_text=raw_text,
+                platform=platform,
+                model=model,
+                dry_run=dry_run,
+            )
     except Exception as exc:
         backup = Path("/tmp/llm-wiki-backup.txt")
         backup.write_text(raw_text)
@@ -146,6 +179,22 @@ def ingest(
         raise typer.Exit(1) from exc
 
     if as_json:
+        if v4:
+            typer.echo(
+                json.dumps(
+                    {
+                        "written": result.written,
+                        "source_path": str(result.source_path) if result.source_path else None,
+                        "query_paths": [str(path) for path in result.query_paths],
+                        "action_paths": [str(path) for path in result.action_paths],
+                        "query": result.query.model_dump(mode="json") if result.query else None,
+                        "proposals": [proposal.model_dump(mode="json") for proposal in result.proposals],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
         typer.echo(
             json.dumps(
                 {
@@ -160,6 +209,19 @@ def ingest(
         )
         return
 
+    if v4:
+        if result.query:
+            console.print(f"- {result.query.title}: {result.query.one_sentence}")
+        for proposal in result.proposals:
+            console.print(f"- {proposal.action} {proposal.target_title}: {proposal.summary}")
+        if result.written:
+            console.print(
+                f"Wrote {len(result.query_paths)} pending query note(s) and {len(result.action_paths)} action(s)."
+            )
+        else:
+            console.print("Dry run complete; no files written.")
+        return
+
     for note in result.notes:
         console.print(f"- {note.title}: {note.core_conclusion}")
     if result.written:
@@ -171,10 +233,14 @@ def ingest(
 @app.command()
 def review(
     vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
+    v4: bool = typer.Option(False, "--v4", help="Review V4 pending query notes and actions."),
+    kind_filter: Optional[str] = typer.Option(None, "--type", help="Filter V4 pending kind."),
     as_json: bool = typer.Option(False, "--json", help="Output pending notes as machine-readable JSON."),
 ) -> None:
     """List pending notes and merge candidates."""
-    pending = LlmWikiApp().review(vault=vault)
+    pending = LlmWikiApp().review_v4(vault=vault) if v4 else LlmWikiApp().review(vault=vault)
+    if kind_filter:
+        pending = [item for item in pending if kind_filter in item.kind]
     if as_json:
         typer.echo(
             json.dumps(
@@ -224,17 +290,22 @@ def commit(
     ids: Optional[str] = typer.Option(None, "--ids", help="Comma-separated review IDs."),
     all_notes: bool = typer.Option(False, "--all", help="Commit all pending notes."),
     resolve_merges: bool = typer.Option(False, help="Update existing notes with confirmed links."),
+    v4: bool = typer.Option(False, "--v4", help="Commit V4 pending query notes and actions."),
     as_json: bool = typer.Option(False, "--json", help="Output commit result as machine-readable JSON."),
 ) -> None:
     """Approve pending notes and move them into the formal wiki."""
     parsed_ids = [int(item.strip()) for item in ids.split(",") if item.strip()] if ids else None
     try:
-        result = LlmWikiApp().commit(
-            vault=vault,
-            ids=parsed_ids,
-            all_notes=all_notes,
-            resolve_merges=resolve_merges,
-        )
+        wiki_app = LlmWikiApp()
+        if v4:
+            result = wiki_app.commit_v4(vault=vault, ids=parsed_ids, all_notes=all_notes)
+        else:
+            result = wiki_app.commit(
+                vault=vault,
+                ids=parsed_ids,
+                all_notes=all_notes,
+                resolve_merges=resolve_merges,
+            )
     except Exception as exc:
         console.print(str(exc), style="red")
         raise typer.Exit(1) from exc
@@ -251,6 +322,32 @@ def commit(
         )
         return
     console.print(f"Committed {result.committed} note(s).")
+
+
+@app.command("migrate-v4")
+def migrate_v4(
+    vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show migration plan without writing files."),
+    apply: bool = typer.Option(False, "--apply", help="Apply the V4 migration by copying files."),
+    as_json: bool = typer.Option(False, "--json", help="Output migration result as machine-readable JSON."),
+) -> None:
+    """Dry-run or apply the V3-to-V4 migration."""
+    result = LlmWikiApp().migrate_v4(vault=vault, dry_run=dry_run or not apply, apply=apply)
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    console.print("V4 migration dry run." if result["dry_run"] else "V4 migration applied.")
+    for key, value in result["counts"].items():
+        console.print(f"- {key}: {value}")
+
+
+@app.command("rebuild")
+def rebuild(
+    vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
+) -> None:
+    """Regenerate V4 overview, index, log scaffolding, and Base file."""
+    LlmWikiApp().rebuild_v4(vault=vault)
+    console.print("Rebuilt V4 wiki overview, index, and Base.")
 
 
 def _read_until_end() -> str:

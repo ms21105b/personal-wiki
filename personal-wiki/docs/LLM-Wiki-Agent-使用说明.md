@@ -8,6 +8,14 @@
 选择有价值片段 -> ingest 写入 _Inbox -> review 审核 -> commit 进入正式知识库 -> 在 Obsidian 中浏览和维护
 ```
 
+V4 推荐工作流：
+
+```text
+init-v4 初始化结构 -> /edit 或 /file 导入长对话 -> review V4 query/action -> commit -> overview/index 自动更新
+```
+
+V4 的核心变化是：长内容优先进入 `wiki/queries/`，短知识点优先合并进 `wiki/concepts/`、`wiki/comparisons/` 或 `wiki/synthesis/`，完整原文保存在 `raw/sources/`。
+
 ## 1. 这个 Agent 做什么
 
 `llm-wiki` 是一个本地命令行工具，用于把你主动选择的大模型对话片段整理成 Obsidian Markdown 知识库。
@@ -183,6 +191,67 @@ llm-wiki config --preset doubao --vault "/Users/mars/Documents/Obsidian Vault"
 如果使用 preset，也可以继续用 `--model` 和 `--base-url` 覆盖默认值。
 
 ## 6. 日常使用：从对话到知识库
+
+### 6.0 V4：推荐的新结构初始化
+
+第一次使用 V4 时，先运行：
+
+```bash
+llm-wiki init-v4 --vault "/Users/mars/Documents/Obsidian Vault"
+```
+
+它会创建：
+
+```text
+AI Knowledge/purpose.md
+AI Knowledge/schema.md
+AI Knowledge/raw/sources/
+AI Knowledge/wiki/overview.md
+AI Knowledge/wiki/index.md
+AI Knowledge/wiki/queries/
+AI Knowledge/wiki/concepts/
+AI Knowledge/wiki/comparisons/
+AI Knowledge/wiki/synthesis/
+AI Knowledge/.llm-wiki/inbox/
+```
+
+之后在交互模式中，如果当前 Vault 已有 V4 结构：
+
+```text
+/edit       整段对话 -> pending query + actions
+/file PATH  文件导入 -> pending query + actions
+/i          短输入 -> 优先生成 append action
+r           review 本次 V4 pending
+c           commit 本次 V4 pending
+```
+
+命令行自动化可以这样用：
+
+```bash
+llm-wiki ingest --v4 --vault "/Users/mars/Documents/Obsidian Vault" --input-file chat.md
+llm-wiki review --v4 --vault "/Users/mars/Documents/Obsidian Vault"
+llm-wiki commit --v4 --vault "/Users/mars/Documents/Obsidian Vault" --all
+```
+
+短知识点文件：
+
+```bash
+llm-wiki ingest --v4 --short --vault "/Users/mars/Documents/Obsidian Vault" --input-file short.md
+```
+
+从 V3 迁移时，先 dry run：
+
+```bash
+llm-wiki migrate-v4 --vault "/Users/mars/Documents/Obsidian Vault" --dry-run
+```
+
+确认后再 apply：
+
+```bash
+llm-wiki migrate-v4 --vault "/Users/mars/Documents/Obsidian Vault" --apply
+```
+
+V4 migration 默认复制旧文件，不删除 `Packs/`、`Atomic/`、`Sources/`。
 
 ### 6.1 第一步：选择值得整理的片段
 
@@ -811,4 +880,3 @@ llm-wiki review
 llm-wiki commit --ids 1
 去 Obsidian 看 AI Knowledge
 ```
-

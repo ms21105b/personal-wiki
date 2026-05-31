@@ -9,6 +9,33 @@ The v1 workflow is:
 3. `llm-wiki review --vault "/path/to/Vault"`
 4. `llm-wiki commit --vault "/path/to/Vault" --ids 1`
 
+The V4 workflow adds a Karpathy-style project wiki layer:
+
+```bash
+llm-wiki init-v4 --vault "/path/to/Vault"
+llm-wiki ingest --v4 --vault "/path/to/Vault" --input-file selected-chat.md
+llm-wiki review --v4 --vault "/path/to/Vault"
+llm-wiki commit --v4 --vault "/path/to/Vault" --all
+```
+
+V4 writes the main reading surface under:
+
+```text
+AI Knowledge/
+├── purpose.md
+├── schema.md
+├── raw/sources/
+├── wiki/queries/
+├── wiki/concepts/
+├── wiki/comparisons/
+├── wiki/synthesis/
+├── wiki/entities/
+├── wiki/sources/
+└── .llm-wiki/inbox/
+```
+
+Use V4 for daily long conversations and short updates. V1/V2/V3 commands remain available for automation and compatibility.
+
 The Vault path must already exist. On first use inside an existing Vault, the agent creates the `AI Knowledge/` tree.
 
 List candidate Vaults:
@@ -99,6 +126,23 @@ For automation, use:
 llm-wiki ingest --vault "/path/to/Vault" --input-file selected-fragment.md --json
 llm-wiki review --vault "/path/to/Vault" --json
 llm-wiki commit --vault "/path/to/Vault" --ids 1 --json
+```
+
+For V4 automation, use:
+
+```bash
+llm-wiki ingest --v4 --vault "/path/to/Vault" --input-file selected-chat.md --json
+llm-wiki ingest --v4 --short --vault "/path/to/Vault" --input-file short-update.md --json
+llm-wiki review --v4 --vault "/path/to/Vault" --json
+llm-wiki commit --v4 --vault "/path/to/Vault" --ids 1,2 --json
+llm-wiki rebuild --vault "/path/to/Vault"
+```
+
+To migrate an existing V3 tree without deleting source data:
+
+```bash
+llm-wiki migrate-v4 --vault "/path/to/Vault" --dry-run
+llm-wiki migrate-v4 --vault "/path/to/Vault" --apply
 ```
 
 `ingest --json` emits the source path, pending note paths, and extracted notes. `review --json` emits pending notes, tags, related links, and merge candidates. `commit --json` emits the committed count and final note paths.

@@ -7,6 +7,7 @@ from llm_wiki.dedupe import DedupeEngine
 from llm_wiki.markdown import write_markdown
 from llm_wiki.models import ExtractedNote
 from llm_wiki.providers import get_provider_preset
+from llm_wiki.slug import slugify
 
 
 def test_write_and_load_config_resolves_environment_api_key(tmp_path: Path, monkeypatch) -> None:
@@ -94,3 +95,12 @@ def test_dedupe_falls_back_when_embeddings_are_requested_but_unavailable(
 
     assert candidates[0]["title"] == "LLM Wiki 方法"
     assert candidates[0]["similarity"] == 1.0
+
+
+def test_slugify_keeps_chinese_readable_when_pypinyin_is_unavailable(monkeypatch) -> None:
+    monkeypatch.setattr("llm_wiki.slug.lazy_pinyin", None)
+
+    slug = slugify("上下文窗口管理策略")
+
+    assert "u4e0a" not in slug
+    assert slug == "上下文窗口管理策略"

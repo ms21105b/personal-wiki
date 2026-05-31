@@ -10,7 +10,7 @@ import yaml
 import pytest
 
 from llm_wiki import extractor as extractor_module
-from llm_wiki.models import CapturePack, ExtractedNote
+from llm_wiki.models import CapturePack, ExtractedNote, QueryNote, WikiProposal
 from llm_wiki.workflow import LlmWikiApp
 from llm_wiki.markdown import read_markdown, write_markdown
 
@@ -99,6 +99,34 @@ class FakePackExtractor(FakeExtractor):
         )
 
 
+class FakeV4Extractor(FakeExtractor):
+    def extract_v4_capture(self, raw_text: str, rules: str) -> tuple[QueryNote, list[WikiProposal]]:
+        assert "Schema" in rules
+        return (
+            QueryNote(
+                title="Agent Tool Design Session",
+                one_sentence="Agent tools should be narrow, readable, and easy to recover from.",
+                summary=["The conversation explains tool design as a reliability skill."],
+                key_takeaways=["Use focused tool contracts.", "Make errors readable."],
+                follow_up_questions=["How should tool descriptions be evaluated?"],
+                topics=["Agent 工具设计"],
+                tags=["agent/tooling", "ai/agent"],
+                source_excerpt="Tools should be narrow and readable.",
+            ),
+            [
+                WikiProposal(
+                    type="concept_update",
+                    target_title="Agent Tool Design",
+                    action="append",
+                    confidence="high",
+                    summary="Tool contracts should stay narrow and error messages readable.",
+                    rationale="This updates an existing concept.",
+                    source_excerpt="narrow and readable",
+                )
+            ],
+        )
+
+
 def test_ingest_writes_pending_source_and_atomic_note_to_inbox(tmp_path: Path) -> None:
     vault = tmp_path / "Vault"
     vault.mkdir()
@@ -130,6 +158,198 @@ def test_ingest_writes_pending_source_and_atomic_note_to_inbox(tmp_path: Path) -
     assert "raw sources separate from compiled notes" in note_text
     base = yaml.safe_load((vault / "AI Knowledge" / "AI 知识整理.base").read_text())
     assert base["views"][0]["name"] == "Pending"
+
+
+def test_init_v4_creates_karpathy_tree_and_is_idempotent(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeExtractor())
+
+    app.init_v4(vault=vault)
+    (vault / "AI Knowledge" / "purpose.md").write_text("# Custom Purpose\n")
+    app.init_v4(vault=vault)
+
+    root = vault / "AI Knowledge"
+    assert (root / "purpose.md").read_text() == "# Custom Purpose\n"
+    assert (root / "schema.md").exists()
+    assert (root / "raw" / "sources").is_dir()
+    assert (root / "raw" / "assets").is_dir()
+    assert (root / "wiki" / "overview.md").exists()
+    assert (root / "wiki" / "index.md").exists()
+    assert (root / "wiki" / "log.md").exists()
+    assert (root / "wiki" / "concepts").is_dir()
+    assert (root / ".llm-wiki" / "inbox" / "actions").is_dir()
+    assert (root / ".llm-wiki" / "history").is_dir()
+
+
+def test_v4_ingest_writes_query_source_and_action(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeV4Extractor())
+    app.init_v4(vault=vault)
+
+    result = app.ingest_v4(
+        vault=vault,
+        raw_text="## ChatGPT\n\n| topic | point |\n| --- | --- |\n| tools | narrow |",
+        platform="chatgpt",
+        model="gpt-4o",
+    )
+
+    assert result.written is True
+    assert result.source_path is not None
+    assert result.query_paths
+    assert result.action_paths
+    assert result.source_path.parent == vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "sources"
+    assert result.query_paths[0].parent == vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "queries"
+    assert result.action_paths[0].parent == vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "actions"
+    assert "| tools | narrow |" in result.source_path.read_text()
+    query_meta, query_body = read_markdown(result.query_paths[0])
+    assert query_meta["type"] == "query-note"
+    assert query_meta["review_state"] == "pending"
+    assert "Agent tools should be narrow" in query_body
+    action_meta, action_body = read_markdown(result.action_paths[0])
+    assert action_meta["type"] == "wiki-action"
+    assert action_meta["target_type"] == "concept"
+    assert action_meta["action"] == "append"
+    assert "Tool contracts should stay narrow" in action_body
+
+
+def test_v4_review_lists_pending_query_and_actions(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeV4Extractor())
+    app.init_v4(vault=vault)
+    app.ingest_v4(vault=vault, raw_text="Agent tools", platform="chatgpt", model="gpt-4o")
+
+    pending = app.review_v4(vault=vault)
+
+    assert [item.kind for item in pending] == ["query-note", "wiki-action"]
+    assert pending[0].title == "Agent Tool Design Session"
+    assert pending[1].title == "Append concept: Agent Tool Design"
+
+
+def test_v4_commit_moves_query_source_and_appends_concept(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeV4Extractor())
+    app.init_v4(vault=vault)
+    concept = vault / "AI Knowledge" / "wiki" / "concepts" / "agent-tool-design.md"
+    write_markdown(
+        concept,
+        {
+            "title": "Agent Tool Design",
+            "type": "concept",
+            "review_state": "approved",
+            "updated": "2026-05-30",
+            "tags": ["agent/tooling"],
+        },
+        """# Agent Tool Design
+
+## 核心定义
+旧定义。
+
+## 补充与更新
+""",
+    )
+    app.ingest_v4(vault=vault, raw_text="Agent tools should be focused.", platform="chatgpt", model="gpt-4o")
+
+    result = app.commit_v4(vault=vault, all_notes=True)
+
+    assert result.committed == 2
+    assert (vault / "AI Knowledge" / "wiki" / "queries" / "agent-tool-design-session.md").exists()
+    assert not any((vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "queries").glob("*.md"))
+    assert not any((vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "actions").glob("*.md"))
+    assert any((vault / "AI Knowledge" / "raw" / "sources").glob("*.md"))
+    assert any((vault / "AI Knowledge" / "wiki" / "sources").glob("*.md"))
+    _, concept_body = read_markdown(concept)
+    assert "Tool contracts should stay narrow" in concept_body
+    assert "wiki/sources/" in concept_body
+    assert "Agent Tool Design Session" in (vault / "AI Knowledge" / "wiki" / "overview.md").read_text()
+    assert "Agent Tool Design" in (vault / "AI Knowledge" / "wiki" / "index.md").read_text()
+    assert "v4 commit" in (vault / "AI Knowledge" / "wiki" / "log.md").read_text()
+
+
+def test_v4_short_ingest_creates_append_action_for_unique_concept(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeExtractor())
+    app.init_v4(vault=vault)
+    concept = vault / "AI Knowledge" / "wiki" / "concepts" / "llm-wiki-fang-fa.md"
+    write_markdown(
+        concept,
+        {
+            "title": "LLM Wiki 方法",
+            "type": "concept",
+            "review_state": "approved",
+            "updated": "2026-05-30",
+        },
+        "# LLM Wiki 方法\n\n## 核心定义\n旧定义。\n\n## 补充与更新\n",
+    )
+
+    result = app.ingest_v4_short(
+        vault=vault,
+        raw_text="补充：LLM Wiki 要保留 raw source。",
+        platform="chatgpt",
+        model="gpt-4o",
+    )
+
+    assert result.query_paths == []
+    assert len(result.action_paths) == 1
+    action_meta, action_body = read_markdown(result.action_paths[0])
+    assert action_meta["type"] == "wiki-action"
+    assert action_meta["target_title"] == "LLM Wiki 方法"
+    assert action_meta["target_path"] == "AI Knowledge/wiki/concepts/llm-wiki-fang-fa.md"
+    assert "LLM wiki keeps raw sources separate" in action_body
+
+
+def test_migrate_v4_dry_run_writes_nothing(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    root = vault / "AI Knowledge"
+    (root / "Packs").mkdir(parents=True)
+    (root / "Atomic").mkdir()
+    (root / "Sources").mkdir()
+    (root / "Topics").mkdir()
+    (root / "Packs" / "pack.md").write_text("# Pack\n")
+    (root / "Atomic" / "concept.md").write_text("# Concept\n")
+    (root / "Sources" / "2026-05-31-001.md").write_text("# Source\n")
+    (root / "Topics" / "Topic.md").write_text("# Topic\n")
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeExtractor())
+
+    result = app.migrate_v4(vault=vault, dry_run=True, apply=False)
+
+    assert result["dry_run"] is True
+    assert result["counts"]["packs"] == 1
+    assert result["counts"]["atomic"] == 1
+    assert result["counts"]["sources"] == 1
+    assert result["counts"]["topics"] == 1
+    assert not (root / "wiki").exists()
+    assert not (root / "legacy").exists()
+
+
+def test_migrate_v4_apply_copies_legacy_files_without_deleting_sources(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    root = vault / "AI Knowledge"
+    (root / "Packs").mkdir(parents=True)
+    (root / "Atomic").mkdir()
+    (root / "Sources").mkdir()
+    (root / "Topics").mkdir()
+    write_markdown(root / "Packs" / "pack.md", {"title": "Pack", "type": "capture-pack"}, "# Pack\n")
+    write_markdown(root / "Atomic" / "concept.md", {"title": "Concept", "type": "atomic-note"}, "# Concept\n")
+    write_markdown(root / "Sources" / "2026-05-31-001.md", {"type": "source"}, "# Source\n")
+    (root / "Topics" / "Topic.md").write_text("# Topic\n")
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeExtractor())
+
+    result = app.migrate_v4(vault=vault, dry_run=False, apply=True)
+
+    assert result["dry_run"] is False
+    assert (root / "wiki" / "queries" / "pack.md").exists()
+    assert (root / "wiki" / "concepts" / "concept.md").exists()
+    assert (root / "raw" / "sources" / "2026-05-31-001.md").exists()
+    assert (root / "wiki" / "sources" / "2026-05-31-001.md").exists()
+    assert (root / "legacy" / "Topics" / "Topic.md").exists()
+    assert (root / "Packs" / "pack.md").exists()
+    assert (root / "Sources" / "2026-05-31-001.md").exists()
+    assert "Pack" in (root / "wiki" / "index.md").read_text()
 
 
 def test_capture_pack_ingest_writes_pack_and_caps_atomics(tmp_path: Path) -> None:

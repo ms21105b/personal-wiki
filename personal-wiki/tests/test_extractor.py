@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from llm_wiki.config import LlmConfig
-from llm_wiki.extractor import OpenAIExtractor, parse_capture_pack, parse_extracted_notes
+from llm_wiki.extractor import OpenAIExtractor, parse_capture_pack, parse_extracted_notes, parse_v4_capture
 
 
 def test_parse_extracted_notes_accepts_json_code_fence() -> None:
@@ -88,6 +88,40 @@ def test_parse_capture_pack_normalizes_loose_atomic_text_fields() -> None:
     assert atomics[0].scenarios == "Temperature=0用于数学题、代码生成。\nTemperature=1~1.5用于创意写作。"
     assert atomics[0].mechanism == "Temperature重塑softmax概率分布。\nTop P裁剪候选token集。"
     assert atomics[0].caveats == "OpenAI建议只调整Temperature或Top P之一。"
+
+
+def test_parse_v4_long_output_accepts_query_and_proposals() -> None:
+    query, proposals = parse_v4_capture(
+        """{
+  "query": {
+    "title": "Agent Tool Design",
+    "one_sentence": "Tools should be narrow and readable.",
+    "summary": ["Tool descriptions shape agent reliability."],
+    "key_takeaways": ["Keep each tool focused."],
+    "follow_up_questions": ["How should tool errors be phrased?"],
+    "topics": "Agent 工具, Tool Design",
+    "tags": "agent/tooling, ai/agent",
+    "source_excerpt": "Tools should be narrow and readable."
+  },
+  "proposals": [
+    {
+      "type": "concept_update",
+      "target_title": "Agent Tool Design",
+      "action": "append",
+      "confidence": 0.91,
+      "summary": "Append this update to the existing concept page.",
+      "rationale": "The update clarifies tool design practice.",
+      "source_excerpt": "Tools should be narrow"
+    }
+  ]
+}"""
+    )
+
+    assert query.title == "Agent Tool Design"
+    assert query.topics == ["Agent 工具", "Tool Design"]
+    assert query.tags == ["agent/tooling", "ai/agent"]
+    assert proposals[0].target_title == "Agent Tool Design"
+    assert proposals[0].confidence == "high"
 
 
 def test_openai_extractor_rejects_missing_api_key_before_network_call() -> None:

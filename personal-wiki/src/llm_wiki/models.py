@@ -94,6 +94,57 @@ class MergeAction(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
 
+class QueryNote(BaseModel):
+    title: str
+    one_sentence: str
+    summary: list[str] = Field(default_factory=list)
+    key_takeaways: list[str] = Field(default_factory=list)
+    follow_up_questions: list[str] = Field(default_factory=list)
+    topics: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=lambda: ["ai/llm"])
+    source_excerpt: str
+
+    @field_validator("summary", "key_takeaways", "follow_up_questions", mode="before")
+    @classmethod
+    def normalize_text_list(cls, value: Any) -> list[str] | Any:
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        return value
+
+    @field_validator("topics", "tags", mode="before")
+    @classmethod
+    def normalize_string_list(cls, value: Any) -> list[str] | Any:
+        if isinstance(value, str):
+            return [item.strip() for item in value.replace("，", ",").split(",") if item.strip()]
+        return value
+
+
+class WikiProposal(BaseModel):
+    type: str
+    target_title: str
+    action: str
+    confidence: str = "medium"
+    summary: str
+    rationale: str = ""
+    source_excerpt: str
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def normalize_confidence(cls, value: Any) -> str:
+        return ExtractedNote.normalize_confidence(value)
+
+
+class V4IngestResult(BaseModel):
+    written: bool
+    query: QueryNote | None = None
+    proposals: list[WikiProposal] = Field(default_factory=list)
+    source_path: Path | None = None
+    query_paths: list[Path] = Field(default_factory=list)
+    action_paths: list[Path] = Field(default_factory=list)
+
+    model_config = {"arbitrary_types_allowed": True}
+
+
 class IngestResult(BaseModel):
     written: bool
     notes: list[ExtractedNote]

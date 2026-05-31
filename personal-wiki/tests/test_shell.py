@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from llm_wiki.config import AppConfig, LlmConfig
-from llm_wiki.models import CommitResult, ExtractedNote, IngestResult, PendingNote
+from llm_wiki.models import CommitResult, ExtractedNote, IngestResult, PendingNote, QueryNote, V4IngestResult, WikiProposal
 from llm_wiki.shell import LlmWikiShell
 
 
@@ -15,8 +15,12 @@ class FakeWikiApp:
             default_vault=vault,
         )
         self.ingested_texts: list[str] = []
+        self.v4_ingested_texts: list[str] = []
+        self.v4_short_texts: list[str] = []
         self.commits: list[dict[str, object]] = []
+        self.v4_commits: list[dict[str, object]] = []
         self.session_paths: list[Path] = []
+        self.v4_session_paths: list[Path] = []
         self.old_path = vault / "AI Knowledge" / "_Inbox" / "Atomic" / "old.md"
 
     def ingest(
@@ -51,6 +55,74 @@ class FakeWikiApp:
             source_path=vault / "AI Knowledge" / "_Inbox" / "Sources" / f"source-{len(self.ingested_texts)}.md",
             note_paths=[path],
             pack_paths=[path] if capture_pack else [],
+        )
+
+    def ingest_v4(
+        self,
+        *,
+        vault: Path | None,
+        raw_text: str,
+        platform: str,
+        model: str,
+        dry_run: bool = False,
+    ) -> V4IngestResult:
+        self.v4_ingested_texts.append(raw_text)
+        path = vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "queries" / f"v4-{len(self.v4_ingested_texts)}.md"
+        action = vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "actions" / f"v4-action-{len(self.v4_ingested_texts)}.md"
+        self.v4_session_paths.extend([path, action])
+        return V4IngestResult(
+            written=True,
+            query=QueryNote(
+                title=f"V4 Query {len(self.v4_ingested_texts)}",
+                one_sentence="V4 query summary.",
+                summary=["summary"],
+                key_takeaways=["takeaway"],
+                follow_up_questions=[],
+                topics=[],
+                tags=["ai/llm"],
+                source_excerpt="source",
+            ),
+            proposals=[
+                WikiProposal(
+                    type="concept_update",
+                    target_title="V4 Concept",
+                    action="append",
+                    confidence="high",
+                    summary="V4 action summary.",
+                    source_excerpt="source",
+                )
+            ],
+            source_path=vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "sources" / "source.md",
+            query_paths=[path],
+            action_paths=[action],
+        )
+
+    def ingest_v4_short(
+        self,
+        *,
+        vault: Path | None,
+        raw_text: str,
+        platform: str,
+        model: str,
+        dry_run: bool = False,
+    ) -> V4IngestResult:
+        self.v4_short_texts.append(raw_text)
+        action = vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "actions" / f"v4-short-{len(self.v4_short_texts)}.md"
+        self.v4_session_paths.append(action)
+        return V4IngestResult(
+            written=True,
+            proposals=[
+                WikiProposal(
+                    type="concept_update",
+                    target_title="V4 Concept",
+                    action="append",
+                    confidence="high",
+                    summary="Short action summary.",
+                    source_excerpt="source",
+                )
+            ],
+            source_path=vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "sources" / "short-source.md",
+            action_paths=[action],
         )
 
     def review(self, *, vault: Path | None) -> list[PendingNote]:
@@ -90,6 +162,30 @@ class FakeWikiApp:
         self.commits.append({"ids": ids, "all_notes": all_notes})
         final_paths = [vault / "AI Knowledge" / "Atomic" / path.name for path in self.session_paths]
         return CommitResult(committed=len(ids or []), note_paths=final_paths)
+
+    def review_v4(self, *, vault: Path | None) -> list[PendingNote]:
+        return [
+            PendingNote(
+                id=index,
+                path=path,
+                title=path.stem,
+                summary="V4 summary",
+                kind="query-note" if "action" not in path.name and "short" not in path.name else "wiki-action",
+                tags=[],
+                related=[],
+            )
+            for index, path in enumerate(self.v4_session_paths, start=1)
+        ]
+
+    def commit_v4(
+        self,
+        *,
+        vault: Path | None,
+        ids: list[int] | None = None,
+        all_notes: bool = False,
+    ) -> CommitResult:
+        self.v4_commits.append({"ids": ids, "all_notes": all_notes})
+        return CommitResult(committed=len(ids or []), note_paths=self.v4_session_paths)
 
 
 def test_shell_commit_defaults_to_current_session_notes(tmp_path: Path, capsys) -> None:
@@ -168,3 +264,21 @@ def test_shell_edit_command_reads_saved_temp_file(tmp_path: Path) -> None:
     shell.run()
 
     assert app.ingested_texts == ["# ChatGPT 对话\n\n| 问题 | 回答 |\n| --- | --- |\n| A | B |\n"]
+
+
+def test_shell_v4_vault_routes_file_short_and_commit_to_v4(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    (vault / "AI Knowledge" / "wiki").mkdir(parents=True)
+    (vault / "AI Knowledge" / "schema.md").write_text("# Schema\n")
+    source_file = tmp_path / "chat.md"
+    source_file.write_text("# Chat\n\nV4 content")
+    app = FakeWikiApp(vault)
+    inputs = iter(["", f"/file {source_file}", "/i", "short update", "/done", "c", "y", "q"])
+    shell = LlmWikiShell(wiki_app=app, input_func=lambda _prompt="": next(inputs))
+
+    shell.run()
+
+    assert app.v4_ingested_texts == [source_file.read_text()]
+    assert app.v4_short_texts == ["short update"]
+    assert app.ingested_texts == []
+    assert app.v4_commits == [{"ids": [1, 2, 3], "all_notes": False}]

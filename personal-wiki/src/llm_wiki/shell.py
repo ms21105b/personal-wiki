@@ -38,6 +38,8 @@ class LlmWikiShell:
         self.session_pack_paths: list[Path] = []
         self.session_note_paths: list[Path] = []
         self.session_merge_action_paths: list[Path] = []
+        self.session_v4_query_paths: list[Path] = []
+        self.session_v4_action_paths: list[Path] = []
         self.session_source_paths: list[Path] = []
 
     def run(self) -> None:
@@ -95,6 +97,8 @@ class LlmWikiShell:
             self.session_pack_paths.clear()
             self.session_note_paths.clear()
             self.session_merge_action_paths.clear()
+            self.session_v4_query_paths.clear()
+            self.session_v4_action_paths.clear()
             self.session_source_paths.clear()
 
         vaults = self._vault_options()
@@ -153,14 +157,29 @@ class LlmWikiShell:
 
     def _ingest_raw(self, raw_text: str, *, capture_pack: bool, merge_short: bool = False) -> None:
         try:
-            result = self.wiki_app.ingest(
-                vault=self.current_vault,
-                raw_text=raw_text,
-                platform=self._default_platform(),
-                model=self.wiki_app.config.llm.model or "unknown",
-                capture_pack=capture_pack,
-                merge_short=merge_short,
-            )
+            if self._is_v4_vault() and merge_short:
+                result = self.wiki_app.ingest_v4_short(
+                    vault=self.current_vault,
+                    raw_text=raw_text,
+                    platform=self._default_platform(),
+                    model=self.wiki_app.config.llm.model or "unknown",
+                )
+            elif self._is_v4_vault() and capture_pack:
+                result = self.wiki_app.ingest_v4(
+                    vault=self.current_vault,
+                    raw_text=raw_text,
+                    platform=self._default_platform(),
+                    model=self.wiki_app.config.llm.model or "unknown",
+                )
+            else:
+                result = self.wiki_app.ingest(
+                    vault=self.current_vault,
+                    raw_text=raw_text,
+                    platform=self._default_platform(),
+                    model=self.wiki_app.config.llm.model or "unknown",
+                    capture_pack=capture_pack,
+                    merge_short=merge_short,
+                )
         except Exception as exc:
             backup = Path("/tmp/llm-wiki-backup.txt")
             backup.write_text(raw_text)
@@ -169,6 +188,16 @@ class LlmWikiShell:
 
         if result.source_path is not None:
             self.session_source_paths.append(result.source_path)
+        if hasattr(result, "query_paths"):
+            self.session_v4_query_paths.extend(result.query_paths)
+            self.session_v4_action_paths.extend(result.action_paths)
+            if result.query is not None:
+                self.console.print(f"- Query: {result.query.title}: {result.query.one_sentence}")
+            for proposal in result.proposals:
+                self.console.print(f"- {proposal.action} {proposal.target_title}: {proposal.summary}")
+            total = len(result.query_paths) + len(result.action_paths)
+            self.console.print(f"已生成 {total} 条 pending items。")
+            return
         self.session_pack_paths.extend(result.pack_paths)
         self.session_note_paths.extend(result.note_paths)
         self.session_merge_action_paths.extend(result.merge_action_paths)
@@ -226,7 +255,7 @@ class LlmWikiShell:
     def _review(self, *, session_only: bool) -> None:
         if not self._select_vault():
             return
-        pending = self._session_pending() if session_only else self.wiki_app.review(vault=self.current_vault)
+        pending = self._session_pending() if session_only else self._all_pending()
         title = "Session Pending Notes" if session_only else "All Pending Notes"
         self._print_pending(title, pending)
 
@@ -243,18 +272,27 @@ class LlmWikiShell:
             return
         ids = [item.id for item in pending]
         committed_inbox_paths = {item.path.resolve() for item in pending}
-        result = self.wiki_app.commit(vault=self.current_vault, ids=ids)
+        if self._is_v4_vault():
+            result = self.wiki_app.commit_v4(vault=self.current_vault, ids=ids)
+        else:
+            result = self.wiki_app.commit(vault=self.current_vault, ids=ids)
         self.session_pack_paths = [path for path in self.session_pack_paths if path.resolve() not in committed_inbox_paths]
         self.session_note_paths = [path for path in self.session_note_paths if path.resolve() not in committed_inbox_paths]
         self.session_merge_action_paths = [
             path for path in self.session_merge_action_paths if path.resolve() not in committed_inbox_paths
+        ]
+        self.session_v4_query_paths = [
+            path for path in self.session_v4_query_paths if path.resolve() not in committed_inbox_paths
+        ]
+        self.session_v4_action_paths = [
+            path for path in self.session_v4_action_paths if path.resolve() not in committed_inbox_paths
         ]
         self.console.print(f"Committed {result.committed} note(s).")
 
     def _commit_all(self) -> None:
         if not self._select_vault():
             return
-        pending = self.wiki_app.review(vault=self.current_vault)
+        pending = self._all_pending()
         if not pending:
             self.console.print("当前 Vault 没有 pending notes。")
             return
@@ -263,11 +301,20 @@ class LlmWikiShell:
             self.console.print("已取消 commit all。")
             return
         committed_inbox_paths = {item.path.resolve() for item in pending}
-        result = self.wiki_app.commit(vault=self.current_vault, all_notes=True)
+        if self._is_v4_vault():
+            result = self.wiki_app.commit_v4(vault=self.current_vault, all_notes=True)
+        else:
+            result = self.wiki_app.commit(vault=self.current_vault, all_notes=True)
         self.session_pack_paths = [path for path in self.session_pack_paths if path.resolve() not in committed_inbox_paths]
         self.session_note_paths = [path for path in self.session_note_paths if path.resolve() not in committed_inbox_paths]
         self.session_merge_action_paths = [
             path for path in self.session_merge_action_paths if path.resolve() not in committed_inbox_paths
+        ]
+        self.session_v4_query_paths = [
+            path for path in self.session_v4_query_paths if path.resolve() not in committed_inbox_paths
+        ]
+        self.session_v4_action_paths = [
+            path for path in self.session_v4_action_paths if path.resolve() not in committed_inbox_paths
         ]
         self.console.print(f"Committed {result.committed} note(s).")
 
@@ -278,9 +325,22 @@ class LlmWikiShell:
                 *self.session_pack_paths,
                 *self.session_note_paths,
                 *self.session_merge_action_paths,
+                *self.session_v4_query_paths,
+                *self.session_v4_action_paths,
             ]
         }
-        return [item for item in self.wiki_app.review(vault=self.current_vault) if item.path.resolve() in wanted]
+        return [item for item in self._all_pending() if item.path.resolve() in wanted]
+
+    def _all_pending(self) -> list[PendingNote]:
+        if self._is_v4_vault():
+            return self.wiki_app.review_v4(vault=self.current_vault)
+        return self.wiki_app.review(vault=self.current_vault)
+
+    def _is_v4_vault(self) -> bool:
+        if self.current_vault is None:
+            return False
+        root = self.current_vault / "AI Knowledge"
+        return (root / "schema.md").exists() and (root / "wiki").is_dir()
 
     def _print_pending(self, title: str, pending: list[PendingNote]) -> None:
         if not pending:

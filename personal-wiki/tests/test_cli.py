@@ -88,6 +88,23 @@ def test_cli_config_can_use_provider_preset(tmp_path: Path) -> None:
     assert "https://api.deepseek.com/v1" in doctor.output
 
 
+def test_cli_init_v4_creates_karpathy_tree(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+
+    result = runner.invoke(
+        app,
+        ["init-v4", "--vault", str(vault)],
+        env={"LLM_WIKI_CONFIG_DIR": str(tmp_path / "config")},
+    )
+
+    assert result.exit_code == 0
+    assert "V4 wiki initialized" in result.output
+    assert (vault / "AI Knowledge" / "purpose.md").exists()
+    assert (vault / "AI Knowledge" / "schema.md").exists()
+    assert (vault / "AI Knowledge" / "wiki" / "overview.md").exists()
+
+
 def test_cli_vaults_lists_discovered_vault_paths(tmp_path: Path) -> None:
     vault = tmp_path / "Research Vault"
     (vault / ".obsidian").mkdir(parents=True)
@@ -187,6 +204,94 @@ def test_cli_ingest_from_json_writes_pending_note_without_live_llm(tmp_path: Pat
     commit_payload = json.loads(commit.output)
     assert commit_payload["committed"] == 1
     assert commit_payload["note_paths"][0].endswith("AI Knowledge/Atomic/llm-wiki.md")
+
+
+def test_cli_v4_ingest_review_commit_from_json(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    fixture = tmp_path / "v4.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "query": {
+                    "title": "Agent Tool Design Session",
+                    "one_sentence": "Tool design affects agent reliability.",
+                    "summary": ["Narrow tools are easier to use."],
+                    "key_takeaways": ["Keep tool responsibilities focused."],
+                    "follow_up_questions": ["How should errors be designed?"],
+                    "topics": ["Agent 工具设计"],
+                    "tags": ["agent/tooling"],
+                    "source_excerpt": "Tool design affects agent reliability.",
+                },
+                "proposals": [
+                    {
+                        "type": "concept_update",
+                        "target_title": "Agent Tool Design",
+                        "action": "create",
+                        "confidence": "high",
+                        "summary": "Tool design affects agent reliability.",
+                        "rationale": "No existing page in this fixture.",
+                        "source_excerpt": "Tool design affects agent reliability.",
+                    }
+                ],
+            }
+        )
+    )
+    raw = tmp_path / "chat.md"
+    raw.write_text("# Chat\n\nTool design affects agent reliability.")
+    env = {"LLM_WIKI_CONFIG_DIR": str(tmp_path / "config")}
+
+    init = runner.invoke(app, ["init-v4", "--vault", str(vault)], env=env)
+    ingest = runner.invoke(
+        app,
+        [
+            "ingest",
+            "--vault",
+            str(vault),
+            "--platform",
+            "chatgpt",
+            "--model",
+            "gpt-4o",
+            "--input-file",
+            str(raw),
+            "--from-json",
+            str(fixture),
+            "--v4",
+            "--json",
+        ],
+        env=env,
+    )
+    review = runner.invoke(app, ["review", "--vault", str(vault), "--v4", "--json"], env=env)
+    commit = runner.invoke(app, ["commit", "--vault", str(vault), "--v4", "--all", "--json"], env=env)
+
+    assert init.exit_code == 0
+    assert ingest.exit_code == 0
+    ingest_payload = json.loads(ingest.output)
+    assert ingest_payload["query_paths"]
+    assert ingest_payload["action_paths"]
+    assert review.exit_code == 0
+    assert [item["kind"] for item in json.loads(review.output)] == ["query-note", "wiki-action"]
+    assert commit.exit_code == 0
+    assert json.loads(commit.output)["committed"] == 2
+    assert (vault / "AI Knowledge" / "wiki" / "queries" / "agent-tool-design-session.md").exists()
+
+
+def test_cli_migrate_v4_dry_run_reports_counts_without_writing(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    root = vault / "AI Knowledge"
+    (root / "Packs").mkdir(parents=True)
+    (root / "Packs" / "pack.md").write_text("# Pack\n")
+
+    result = runner.invoke(
+        app,
+        ["migrate-v4", "--vault", str(vault), "--dry-run", "--json"],
+        env={"LLM_WIKI_CONFIG_DIR": str(tmp_path / "config")},
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["counts"]["packs"] == 1
+    assert not (root / "wiki").exists()
 
 
 def test_cli_review_table_includes_recommended_tags_and_topics(tmp_path: Path) -> None:

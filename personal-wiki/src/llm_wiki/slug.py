@@ -26,6 +26,9 @@ FALLBACK_PINYIN = {
 
 
 def slugify(title: str) -> str:
+    if lazy_pinyin is None and _has_unknown_chinese(title):
+        return _slugify_preserve_chinese(title)
+
     parts: list[str] = []
     buffer: list[str] = []
 
@@ -50,7 +53,19 @@ def slugify(title: str) -> str:
 
     flush_buffer()
     slug = "-".join(part for part in parts if part)
-    slug = re.sub(r"[^a-z0-9-]+", "-", slug)
+    slug = re.sub(r"[^a-z0-9\u4e00-\u9fff-]+", "-", slug)
+    slug = re.sub(r"-+", "-", slug).strip("-")
+    return slug or "note"
+
+
+def _has_unknown_chinese(title: str) -> bool:
+    return any("\u4e00" <= char <= "\u9fff" and char not in FALLBACK_PINYIN for char in title)
+
+
+def _slugify_preserve_chinese(title: str) -> str:
+    slug = title.strip().lower()
+    slug = re.sub(r"[\s/_-]+", "-", slug)
+    slug = re.sub(r"[^a-z0-9\u4e00-\u9fff-]+", "", slug)
     slug = re.sub(r"-+", "-", slug).strip("-")
     return slug or "note"
 
@@ -58,7 +73,7 @@ def slugify(title: str) -> str:
 def _pinyin_tokens(char: str) -> list[str]:
     if lazy_pinyin is not None:
         return lazy_pinyin(char)
-    return [FALLBACK_PINYIN.get(char, f"u{ord(char):x}")]
+    return [FALLBACK_PINYIN.get(char, char)]
 
 
 def unique_slug(title: str, existing: set[str]) -> str:

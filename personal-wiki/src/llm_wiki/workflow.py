@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +12,17 @@ from llm_wiki.config import default_config_dir, ensure_global_rules, load_config
 from llm_wiki.dedupe import DedupeEngine
 from llm_wiki.extractor import Extractor, OpenAIExtractor
 from llm_wiki.markdown import read_markdown, replace_frontmatter, write_markdown
-from llm_wiki.models import CapturePack, CommitResult, ExtractedNote, IngestResult, MergeAction, PendingNote
+from llm_wiki.models import (
+    CapturePack,
+    CommitResult,
+    ExtractedNote,
+    IngestResult,
+    MergeAction,
+    PendingNote,
+    QueryNote,
+    V4IngestResult,
+    WikiProposal,
+)
 from llm_wiki.slug import unique_slug
 
 
@@ -259,6 +270,327 @@ class LlmWikiApp:
         ]:
             (vault / "AI Knowledge" / rel).mkdir(parents=True, exist_ok=True)
 
+    def init_v4(self, *, vault: Path | None) -> Path:
+        vault_path = self._resolve_vault(vault)
+        root = vault_path / "AI Knowledge"
+        for rel in [
+            "raw/sources",
+            "raw/assets",
+            "wiki/entities",
+            "wiki/concepts",
+            "wiki/sources",
+            "wiki/queries",
+            "wiki/synthesis",
+            "wiki/comparisons",
+            ".llm-wiki/inbox/queries",
+            ".llm-wiki/inbox/concepts",
+            ".llm-wiki/inbox/synthesis",
+            ".llm-wiki/inbox/comparisons",
+            ".llm-wiki/inbox/entities",
+            ".llm-wiki/inbox/sources",
+            ".llm-wiki/inbox/actions",
+            ".llm-wiki/history",
+        ]:
+            (root / rel).mkdir(parents=True, exist_ok=True)
+        _write_text_if_missing(root / "purpose.md", _default_purpose())
+        _write_text_if_missing(root / "schema.md", _default_schema())
+        _write_text_if_missing(root / "wiki" / "overview.md", "# Overview\n\nV4 wiki overview will be rebuilt from approved pages.\n")
+        _write_text_if_missing(root / "wiki" / "index.md", "# Index\n\nV4 wiki index will be rebuilt from approved pages.\n")
+        _write_text_if_missing(root / "wiki" / "log.md", "# Log\n")
+        config_path = root / ".llm-wiki" / "config.json"
+        if not config_path.exists():
+            config_path.write_text(json.dumps({"version": 4}, ensure_ascii=False, indent=2) + "\n")
+        self._write_base(vault_path)
+        return root
+
+    def ingest_v4(
+        self,
+        *,
+        vault: Path | None,
+        raw_text: str,
+        platform: str,
+        model: str,
+        dry_run: bool = False,
+    ) -> V4IngestResult:
+        vault_path = self._resolve_vault(vault)
+        if len(raw_text.strip()) < 1:
+            raise ValueError("Input is empty.")
+        self.init_v4(vault=vault_path)
+        rules = self._load_v4_rules(vault_path)
+        query, proposals = self._extract_v4_capture(raw_text, rules)
+        proposals = proposals[:5]
+        if dry_run:
+            return V4IngestResult(written=False, query=query, proposals=proposals)
+
+        source_id = self._next_v4_source_id(vault_path)
+        source_path = vault_path / "AI Knowledge" / ".llm-wiki" / "inbox" / "sources" / f"{source_id}.md"
+        source_meta = {
+            "type": "raw-source",
+            "date": self._today(),
+            "platform": platform,
+            "model": model,
+            "source_platform": platform,
+            "source_model": model,
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "pending",
+        }
+        source_body = f"# Raw Source {source_id}\n\n## 原始片段\n{_quote_block(raw_text)}"
+        write_markdown(source_path, source_meta, source_body)
+
+        query_path = self._write_v4_query(vault_path, source_id, platform, model, query, len(proposals))
+        action_paths = [
+            self._write_v4_action(vault_path, source_id, index, platform, model, proposal)
+            for index, proposal in enumerate(proposals, start=1)
+        ]
+        self._write_base(vault_path)
+        return V4IngestResult(
+            written=True,
+            query=query,
+            proposals=proposals,
+            source_path=source_path,
+            query_paths=[query_path],
+            action_paths=action_paths,
+        )
+
+    def ingest_v4_short(
+        self,
+        *,
+        vault: Path | None,
+        raw_text: str,
+        platform: str,
+        model: str,
+        dry_run: bool = False,
+    ) -> V4IngestResult:
+        vault_path = self._resolve_vault(vault)
+        if len(raw_text.strip()) < 1:
+            raise ValueError("Input is empty.")
+        self.init_v4(vault=vault_path)
+        rules = self._load_v4_rules(vault_path)
+        notes = self.extractor.extract(raw_text, rules)
+        if not notes:
+            return V4IngestResult(written=False)
+        note = notes[0]
+        candidates = self._v4_approved_candidates(vault_path, note)
+        if len(candidates) == 1:
+            candidate = candidates[0]
+            proposal = WikiProposal(
+                type="concept_update",
+                target_title=str(candidate["title"]),
+                action="append",
+                confidence="high",
+                summary=note.core_conclusion,
+                rationale="唯一高置信 V4 concept 匹配。",
+                source_excerpt=note.source_excerpt,
+            )
+        else:
+            proposal = WikiProposal(
+                type="concept_update",
+                target_title=note.title,
+                action="create",
+                confidence=note.confidence,
+                summary=note.core_conclusion,
+                rationale="没有唯一高置信匹配，创建候选 concept。",
+                source_excerpt=note.source_excerpt,
+            )
+        if dry_run:
+            return V4IngestResult(written=False, proposals=[proposal])
+
+        source_id = self._next_v4_source_id(vault_path)
+        source_path = vault_path / "AI Knowledge" / ".llm-wiki" / "inbox" / "sources" / f"{source_id}.md"
+        source_meta = {
+            "type": "raw-source",
+            "date": self._today(),
+            "platform": platform,
+            "model": model,
+            "source_platform": platform,
+            "source_model": model,
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "pending",
+        }
+        source_body = f"# Raw Source {source_id}\n\n## 原始片段\n{_quote_block(raw_text)}"
+        write_markdown(source_path, source_meta, source_body)
+        if len(candidates) == 1:
+            action_path = self._write_v4_action_for_target(
+                vault_path,
+                source_id,
+                1,
+                platform,
+                model,
+                proposal,
+                Path(str(candidates[0]["path"])),
+            )
+        else:
+            action_path = self._write_v4_action(vault_path, source_id, 1, platform, model, proposal)
+        self._write_base(vault_path)
+        return V4IngestResult(
+            written=True,
+            proposals=[proposal],
+            source_path=source_path,
+            action_paths=[action_path],
+        )
+
+    def review_v4(self, *, vault: Path | None) -> list[PendingNote]:
+        vault_path = self._resolve_vault(vault)
+        root = vault_path / "AI Knowledge" / ".llm-wiki" / "inbox"
+        paths = [
+            *sorted((root / "queries").glob("*.md"), key=self._pending_sort_key),
+            *sorted((root / "actions").glob("*.md"), key=self._pending_sort_key),
+        ]
+        pending: list[PendingNote] = []
+        for index, path in enumerate(paths, start=1):
+            metadata, body = read_markdown(path)
+            if metadata.get("review_state") != "pending":
+                continue
+            kind = str(metadata.get("type", "query-note"))
+            if kind == "wiki-action":
+                action = str(metadata.get("action", "append")).capitalize()
+                target_type = str(metadata.get("target_type", "concept"))
+                title = f"{action} {target_type}: {metadata.get('target_title', path.stem)}"
+                summary = _section_excerpt(body, "更新内容")
+                tags: list[str] = []
+                related = [str(metadata.get("target_path", ""))]
+            else:
+                title = str(metadata.get("title", path.stem))
+                summary = _section_excerpt(body, "一句话结论")
+                tags = list(metadata.get("tags", []))
+                related = [str(topic) for topic in metadata.get("topics", [])]
+            pending.append(
+                PendingNote(
+                    id=index,
+                    path=path,
+                    title=title,
+                    summary=summary,
+                    kind=kind,
+                    tags=tags,
+                    related=related,
+                    merge_candidates=[],
+                )
+            )
+        return pending
+
+    def commit_v4(
+        self,
+        *,
+        vault: Path | None,
+        ids: list[int] | None = None,
+        all_notes: bool = False,
+    ) -> CommitResult:
+        vault_path = self._resolve_vault(vault)
+        pending = self.review_v4(vault=vault_path)
+        selected_ids = {item.id for item in pending} if all_notes else set(ids or [])
+        if selected_ids:
+            valid_ids = {item.id for item in pending}
+            invalid_ids = sorted(selected_ids - valid_ids)
+            if invalid_ids:
+                joined = ", ".join(str(item) for item in invalid_ids)
+                raise ValueError(f"Invalid pending note id(s): {joined}")
+        if not selected_ids:
+            return CommitResult(committed=0)
+
+        committed_paths: list[Path] = []
+        source_paths: set[Path] = set()
+        for item in pending:
+            if item.id not in selected_ids:
+                continue
+            metadata, _ = read_markdown(item.path)
+            kind = str(metadata.get("type", "query-note"))
+            if kind == "query-note":
+                final_path = self._commit_v4_query(item.path, vault_path, metadata)
+                if final_path is not None:
+                    committed_paths.append(final_path)
+                    source = _v4_source_path_from_link(vault_path, metadata.get("source_note"))
+                    if source is not None:
+                        source_paths.add(source)
+                continue
+            if kind == "wiki-action":
+                target = self._apply_v4_action(item.path, vault_path, metadata)
+                if target is not None:
+                    committed_paths.append(target)
+                    source = _v4_source_path_from_link(vault_path, metadata.get("source_note"))
+                    if source is not None:
+                        source_paths.add(source)
+
+        for source_path in source_paths:
+            self._commit_v4_source(source_path, vault_path)
+
+        if committed_paths:
+            self.rebuild_v4(vault=vault_path)
+            self._append_v4_log(vault_path, len(committed_paths))
+        return CommitResult(committed=len(committed_paths), note_paths=committed_paths)
+
+    def migrate_v4(self, *, vault: Path | None, dry_run: bool = True, apply: bool = False) -> dict[str, Any]:
+        vault_path = self._resolve_vault(vault)
+        root = vault_path / "AI Knowledge"
+        packs = sorted((root / "Packs").glob("*.md"))
+        atomic = sorted((root / "Atomic").glob("*.md"))
+        sources = sorted((root / "Sources").glob("*.md"))
+        topics = sorted((root / "Topics").glob("*.md"))
+        result: dict[str, Any] = {
+            "dry_run": dry_run or not apply,
+            "counts": {
+                "packs": len(packs),
+                "atomic": len(atomic),
+                "sources": len(sources),
+                "topics": len(topics),
+            },
+            "planned": [
+                *[str(root / "wiki" / "queries" / path.name) for path in packs],
+                *[str(root / "wiki" / "concepts" / path.name) for path in atomic],
+                *[str(root / "raw" / "sources" / path.name) for path in sources],
+                *[str(root / "legacy" / "Topics" / path.name) for path in topics],
+            ],
+        }
+        if dry_run or not apply:
+            return result
+
+        self.init_v4(vault=vault_path)
+        for path in packs:
+            _copy_file_if_missing(path, root / "wiki" / "queries" / path.name)
+        for path in atomic:
+            _copy_file_if_missing(path, root / "wiki" / "concepts" / path.name)
+        for path in sources:
+            raw_target = root / "raw" / "sources" / path.name
+            _copy_file_if_missing(path, raw_target)
+            summary = root / "wiki" / "sources" / path.name
+            if not summary.exists():
+                metadata, _ = read_markdown(path)
+                write_markdown(
+                    summary,
+                    {
+                        "title": metadata.get("title", f"Source {path.stem}"),
+                        "type": "source-summary",
+                        "review_state": "approved",
+                        "updated": self._today(),
+                        "raw_source": f"[[raw/sources/{path.stem}]]",
+                    },
+                    f"""# Source {path.stem}
+
+## 来源摘要
+由 V4 migration 从旧 Sources 目录创建。
+
+## 贡献的知识
+- 待后续整理。
+
+## 链接到的页面
+- 待后续链接。
+
+## Raw Source
+- [[raw/sources/{path.stem}]]
+""",
+                )
+        for path in topics:
+            _copy_file_if_missing(path, root / "legacy" / "Topics" / path.name)
+        for name in ["index.md", "整理日志.md", "AI 知识整理.base"]:
+            path = root / name
+            if path.exists():
+                _copy_file_if_missing(path, root / "legacy" / name)
+        history = root / ".llm-wiki" / "history" / f"{self._now_minutes().replace(':', '-')}-migrate-v4.json"
+        history.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        self.rebuild_v4(vault=vault_path)
+        return result
+
     def _extract_capture(self, raw_text: str, rules: str) -> tuple[CapturePack, list[ExtractedNote]]:
         method = getattr(self.extractor, "extract_capture", None)
         if callable(method):
@@ -374,6 +706,23 @@ class LlmWikiApp:
         folder = vault / "AI Knowledge" / "Atomic"
         return sorted(folder.glob("*.md")) if folder.exists() else []
 
+    def _v4_approved_candidates(self, vault: Path, note: ExtractedNote) -> list[dict[str, object]]:
+        engine = DedupeEngine(
+            self.config.similarity_threshold,
+            store_dir=self.config_dir / "embeddings" / _safe_store_name(vault),
+        )
+        candidates = engine.find_candidates(note, self._v4_approved_pages(vault))
+        return [candidate for candidate in candidates if float(candidate.get("similarity", 0.0)) >= self.config.similarity_threshold]
+
+    def _v4_approved_pages(self, vault: Path) -> list[Path]:
+        files: list[Path] = []
+        root = vault / "AI Knowledge" / "wiki"
+        for rel in ["concepts", "comparisons", "synthesis", "entities"]:
+            folder = root / rel
+            if folder.exists():
+                files.extend(sorted(folder.glob("*.md")))
+        return files
+
     def _write_merge_action(self, vault: Path, source_id: str, action: MergeAction) -> Path:
         path = vault / "AI Knowledge" / "_Inbox" / "Merges" / f"{source_id}-merge.md"
         target_rel = _vault_relative(vault, action.target_path)
@@ -399,6 +748,333 @@ class LlmWikiApp:
 """
         write_markdown(path, metadata, body)
         return path
+
+    def _load_v4_rules(self, vault: Path) -> str:
+        base_rules = load_rules(self.config_dir, vault)
+        root = vault / "AI Knowledge"
+        parts = [base_rules]
+        for name in ["purpose.md", "schema.md"]:
+            path = root / name
+            if path.exists():
+                parts.append(f"\n# {name}\n{path.read_text()}")
+        return "\n\n".join(parts)
+
+    def _extract_v4_capture(self, raw_text: str, rules: str) -> tuple[QueryNote, list[WikiProposal]]:
+        method = getattr(self.extractor, "extract_v4_capture", None)
+        if callable(method):
+            return method(raw_text, rules)
+        pack, _ = self._extract_capture(raw_text, rules)
+        query = QueryNote(
+            title=pack.title,
+            one_sentence=pack.one_sentence,
+            summary=pack.structured_summary,
+            key_takeaways=pack.reusable_points,
+            follow_up_questions=pack.follow_up_questions,
+            topics=pack.topics,
+            tags=pack.tags[:3],
+            source_excerpt=pack.source_excerpt,
+        )
+        return query, []
+
+    def _next_v4_source_id(self, vault: Path) -> str:
+        today = self._today()
+        existing: list[int] = []
+        for root in [".llm-wiki/inbox/sources", "raw/sources"]:
+            for path in (vault / "AI Knowledge" / root).glob(f"{today}-*.md"):
+                try:
+                    existing.append(int(path.stem.rsplit("-", 1)[1]))
+                except (IndexError, ValueError):
+                    continue
+        return f"{today}-{(max(existing) if existing else 0) + 1:03d}"
+
+    def _write_v4_query(
+        self,
+        vault: Path,
+        source_id: str,
+        platform: str,
+        model: str,
+        query: QueryNote,
+        proposal_count: int,
+    ) -> Path:
+        existing = {path.stem for path in (vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "queries").glob("*.md")}
+        existing.update(path.stem for path in (vault / "AI Knowledge" / "wiki" / "queries").glob("*.md"))
+        slug = unique_slug(query.title, existing)
+        path = vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "queries" / f"{slug}.md"
+        metadata = {
+            "title": query.title,
+            "type": "query-note",
+            "source_platform": platform,
+            "source_model": model,
+            "source_note": f"[[.llm-wiki/inbox/sources/{source_id}]]",
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "pending",
+            "tags": query.tags[:3],
+            "topics": query.topics,
+            "proposal_count": proposal_count,
+        }
+        write_markdown(path, metadata, self._v4_query_body(query))
+        return path
+
+    def _write_v4_action(
+        self,
+        vault: Path,
+        source_id: str,
+        index: int,
+        platform: str,
+        model: str,
+        proposal: WikiProposal,
+    ) -> Path:
+        target_type = _proposal_target_type(proposal.type)
+        folder = _target_folder(target_type)
+        target_slug = unique_slug(proposal.target_title, set())
+        path = vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "actions" / f"{source_id}-{index:02d}-{target_slug}.md"
+        metadata = {
+            "title": f"{proposal.action} {target_type}: {proposal.target_title}",
+            "type": "wiki-action",
+            "source_platform": platform,
+            "source_model": model,
+            "source_note": f"[[.llm-wiki/inbox/sources/{source_id}]]",
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "pending",
+            "target_type": target_type,
+            "target_title": proposal.target_title,
+            "target_path": f"AI Knowledge/wiki/{folder}/{target_slug}.md",
+            "action": proposal.action,
+            "confidence": proposal.confidence,
+        }
+        write_markdown(path, metadata, self._v4_action_body(proposal))
+        return path
+
+    def _write_v4_action_for_target(
+        self,
+        vault: Path,
+        source_id: str,
+        index: int,
+        platform: str,
+        model: str,
+        proposal: WikiProposal,
+        target_path: Path,
+    ) -> Path:
+        target_type = _proposal_target_type(proposal.type)
+        path = vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "actions" / f"{source_id}-{index:02d}-{target_path.stem}.md"
+        metadata = {
+            "title": f"{proposal.action} {target_type}: {proposal.target_title}",
+            "type": "wiki-action",
+            "source_platform": platform,
+            "source_model": model,
+            "source_note": f"[[.llm-wiki/inbox/sources/{source_id}]]",
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "pending",
+            "target_type": target_type,
+            "target_title": proposal.target_title,
+            "target_path": _vault_relative(vault, target_path),
+            "action": proposal.action,
+            "confidence": proposal.confidence,
+        }
+        write_markdown(path, metadata, self._v4_action_body(proposal))
+        return path
+
+    def _commit_v4_query(self, query_path: Path, vault: Path, metadata: dict[str, Any]) -> Path | None:
+        final_path = vault / "AI Knowledge" / "wiki" / "queries" / query_path.name
+        if final_path.exists():
+            query_path.unlink(missing_ok=True)
+            return None
+        source_id = _v4_source_id_from_link(metadata.get("source_note"))
+        updates: dict[str, Any] = {"review_state": "approved", "updated": self._today()}
+        if source_id:
+            updates["source_note"] = f"[[wiki/sources/{source_id}]]"
+            updates["raw_source"] = f"[[raw/sources/{source_id}]]"
+        replace_frontmatter(query_path, updates)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(query_path), str(final_path))
+        return final_path
+
+    def _apply_v4_action(self, action_path: Path, vault: Path, metadata: dict[str, Any]) -> Path | None:
+        action = str(metadata.get("action", "append"))
+        target = vault / str(metadata.get("target_path", ""))
+        if action == "append" and not target.exists():
+            return None
+        if action == "create" and target.exists():
+            action_path.unlink(missing_ok=True)
+            return None
+        _, action_body = read_markdown(action_path)
+        summary = _section_excerpt(action_body, "更新内容")
+        source_excerpt = _section_excerpt(action_body, "来源摘录").lstrip("> ").strip()
+        source_id = _v4_source_id_from_link(metadata.get("source_note"))
+        source_link = f"[[wiki/sources/{source_id}]]" if source_id else ""
+        raw_link = f"[[raw/sources/{source_id}]]" if source_id else ""
+        if action == "create":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target_meta = {
+                "title": metadata.get("target_title", target.stem),
+                "type": metadata.get("target_type", "concept"),
+                "review_state": "approved",
+                "created": self._today(),
+                "updated": self._today(),
+                "tags": [],
+            }
+            body = self._new_v4_target_body(str(metadata.get("target_title", target.stem)), summary, source_link, raw_link)
+            write_markdown(target, target_meta, body)
+        else:
+            target_meta, target_body = read_markdown(target)
+            item = f"{self._today()}: {summary} 来源：{source_link}；Raw：{raw_link}。摘录：{source_excerpt}"
+            target_body = _append_list_item_to_section(target_body, "补充与更新", item)
+            target_meta["updated"] = self._today()
+            write_markdown(target, target_meta, target_body)
+        action_path.unlink(missing_ok=True)
+        return target
+
+    def _new_v4_target_body(self, title: str, summary: str, source_link: str, raw_link: str) -> str:
+        return f"""# {title}
+
+## 核心定义
+{summary}
+
+## 适用场景
+
+## 方法或机制
+
+## 边界与误区
+
+## 相关来源
+- {source_link}
+- {raw_link}
+
+## 补充与更新
+"""
+
+    def _commit_v4_source(self, source_path: Path, vault: Path) -> None:
+        if not source_path.exists():
+            return
+        source_id = source_path.stem
+        final_raw = vault / "AI Knowledge" / "raw" / "sources" / source_path.name
+        metadata, body = read_markdown(source_path)
+        source_summary = vault / "AI Knowledge" / "wiki" / "sources" / source_path.name
+        if not source_summary.exists():
+            summary_meta = {
+                "title": f"Source {source_id}",
+                "type": "source-summary",
+                "source_platform": metadata.get("source_platform", metadata.get("platform", "")),
+                "source_model": metadata.get("source_model", metadata.get("model", "")),
+                "created": metadata.get("created", self._today()),
+                "updated": self._today(),
+                "review_state": "approved",
+                "raw_source": f"[[raw/sources/{source_id}]]",
+            }
+            summary_body = f"""# Source {source_id}
+
+## 来源摘要
+由 LLM-Wiki V4 自动生成的来源摘要页。
+
+## 贡献的知识
+- 见引用该来源的 query、concept、comparison 或 synthesis 页面。
+
+## 链接到的页面
+- 待后续链接。
+
+## Raw Source
+- [[raw/sources/{source_id}]]
+"""
+            write_markdown(source_summary, summary_meta, summary_body)
+        if final_raw.exists():
+            source_path.unlink(missing_ok=True)
+            return
+        metadata["review_state"] = "approved"
+        metadata["updated"] = self._today()
+        write_markdown(source_path, metadata, body)
+        final_raw.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source_path), str(final_raw))
+
+    def rebuild_v4(self, *, vault: Path | None) -> None:
+        vault_path = self._resolve_vault(vault)
+        root = vault_path / "AI Knowledge"
+        self.init_v4(vault=vault_path)
+        lines = ["# Overview", "", "## 当前知识地图", "由 LLM-Wiki V4 根据已批准页面自动维护。", ""]
+        query_links = self._v4_links(root / "wiki" / "queries")
+        concept_links = self._v4_links(root / "wiki" / "concepts")
+        comparison_links = self._v4_links(root / "wiki" / "comparisons")
+        synthesis_links = self._v4_links(root / "wiki" / "synthesis")
+        lines.extend(["## 最近整理", *query_links[:10], ""])
+        lines.extend(["## 核心概念", *concept_links[:20], ""])
+        lines.extend(["## 对比与综合", *(comparison_links + synthesis_links)[:20], ""])
+        lines.extend(["## 开放问题", "- 从 query notes 的后续问题中继续整理。", ""])
+        (root / "wiki" / "overview.md").write_text("\n".join(lines).rstrip() + "\n")
+
+        index_lines = ["# Index", ""]
+        for heading, folder in [
+            ("Queries", "queries"),
+            ("Concepts", "concepts"),
+            ("Comparisons", "comparisons"),
+            ("Synthesis", "synthesis"),
+            ("Entities", "entities"),
+            ("Sources", "sources"),
+        ]:
+            index_lines.extend([f"## {heading}", *self._v4_links(root / "wiki" / folder), ""])
+        (root / "wiki" / "index.md").write_text("\n".join(index_lines).rstrip() + "\n")
+        self._write_base(vault_path)
+
+    def _v4_links(self, folder: Path) -> list[str]:
+        links: list[str] = []
+        for path in sorted(folder.glob("*.md")):
+            metadata, _ = read_markdown(path)
+            title = str(metadata.get("title", path.stem))
+            rel = path.relative_to(folder.parents[1])
+            links.append(f"- [[{rel.with_suffix('')}|{title}]]")
+        return links or ["- "]
+
+    def _append_v4_log(self, vault: Path, count: int) -> None:
+        path = vault / "AI Knowledge" / "wiki" / "log.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("# Log\n")
+        with path.open("a") as handle:
+            handle.write(f"- {self._now_minutes()} | v4 commit | {count} item(s)\n")
+
+    def _v4_query_body(self, query: QueryNote) -> str:
+        return "\n".join(
+            [
+                f"# {query.title}",
+                "",
+                "## 一句话结论",
+                query.one_sentence,
+                "",
+                "## 整理摘要",
+                *_list_lines(query.summary),
+                "",
+                "## 可复用要点",
+                *_list_lines(query.key_takeaways),
+                "",
+                "## 产生的更新建议",
+                "待 review/commit 时处理。",
+                "",
+                "## 后续问题",
+                *_list_lines(query.follow_up_questions),
+                "",
+                "## 来源",
+                f"> {query.source_excerpt[:150]}",
+                "",
+            ]
+        )
+
+    def _v4_action_body(self, proposal: WikiProposal) -> str:
+        return "\n".join(
+            [
+                f"# {proposal.action.capitalize()} {proposal.target_title}",
+                "",
+                "## 更新内容",
+                proposal.summary,
+                "",
+                "## 选择理由",
+                proposal.rationale or "由 V4 ingest 根据目标页面和内容相似度生成。",
+                "",
+                "## 来源摘录",
+                f"> {proposal.source_excerpt[:150]}",
+                "",
+            ]
+        )
 
     def _today(self) -> str:
         return datetime.now().strftime("%Y-%m-%d")
@@ -678,6 +1354,65 @@ def _list_lines(items: list[str]) -> list[str]:
     return [f"- {item}" for item in items] or ["- "]
 
 
+def _write_text_if_missing(path: Path, text: str) -> None:
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _copy_file_if_missing(source: Path, target: Path) -> None:
+    if target.exists():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def _default_purpose() -> str:
+    return """# Purpose
+
+这个 wiki 用来沉淀大模型对话中值得长期复用的知识、方法、比较和综合判断。
+
+## 关键问题
+- 哪些 LLM/Agent 知识值得长期保存？
+- 哪些对话输出可以转化为稳定概念或个人判断？
+- 哪些短更新应该合并进既有页面，而不是制造新碎片？
+
+## 范围
+- 大模型、Agent、Prompt、知识管理、工具设计相关内容。
+- 用户主动选择并导入的高价值对话或文件。
+
+## 不收录
+- 临时闲聊。
+- 没有复用价值的普通回答。
+- 无法追溯来源的断言。
+"""
+
+
+def _default_schema() -> str:
+    return """# Schema
+
+V4 使用 Karpathy-style project wiki 结构。
+
+## 页面类型
+- `raw/sources/`: 完整原始来源，不可变。
+- `wiki/queries/`: 一次对话或文件导入的整理结果。
+- `wiki/concepts/`: 稳定概念、方法和技术。
+- `wiki/comparisons/`: 并列对比。
+- `wiki/synthesis/`: 跨来源综合判断。
+- `wiki/entities/`: 人物、组织、产品、模型和工具。
+- `wiki/sources/`: 来源摘要，链接 raw source。
+
+## 编译规则
+- 长输入默认生成 query 和更新建议。
+- 短输入默认优先合并到既有页面。
+- 没有高置信目标时才创建候选页面。
+- 每页 tags 最多 3 个。
+- 所有正式内容必须链接来源。
+- 不静默重写旧正文；更新默认追加到 `## 补充与更新`。
+"""
+
+
 def _vault_relative(vault: Path, path: Path) -> str:
     try:
         return str(path.relative_to(vault))
@@ -689,6 +1424,22 @@ def _topic_from_link(link: str) -> str | None:
     if "[[Topics/" not in link:
         return None
     return link.split("[[Topics/", 1)[1].split("]]", 1)[0]
+
+
+def _proposal_target_type(proposal_type: str) -> str:
+    prefix = proposal_type.split("_", 1)[0].strip().lower()
+    if prefix in {"concept", "comparison", "synthesis", "entity"}:
+        return prefix
+    return "concept"
+
+
+def _target_folder(target_type: str) -> str:
+    return {
+        "concept": "concepts",
+        "comparison": "comparisons",
+        "synthesis": "synthesis",
+        "entity": "entities",
+    }.get(target_type, "concepts")
 
 
 def _source_path_from_link(vault: Path, link: object) -> Path | None:
@@ -704,6 +1455,24 @@ def _source_id_from_link(link: object) -> str | None:
     if not isinstance(link, str):
         return None
     for prefix in ("[[_Inbox/Sources/", "[[Sources/"):
+        if prefix in link:
+            return link.split(prefix, 1)[1].split("]]", 1)[0]
+    return None
+
+
+def _v4_source_path_from_link(vault: Path, link: object) -> Path | None:
+    source_id = _v4_source_id_from_link(link)
+    if source_id is None:
+        return None
+    if isinstance(link, str) and "[[.llm-wiki/inbox/sources/" in link:
+        return vault / "AI Knowledge" / ".llm-wiki" / "inbox" / "sources" / f"{source_id}.md"
+    return vault / "AI Knowledge" / "raw" / "sources" / f"{source_id}.md"
+
+
+def _v4_source_id_from_link(link: object) -> str | None:
+    if not isinstance(link, str):
+        return None
+    for prefix in ("[[.llm-wiki/inbox/sources/", "[[raw/sources/", "[[wiki/sources/"):
         if prefix in link:
             return link.split(prefix, 1)[1].split("]]", 1)[0]
     return None
