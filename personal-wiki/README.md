@@ -80,7 +80,7 @@ Start the lightweight shell:
 llm-wiki
 ```
 
-On startup, the shell lists configured vaults plus Obsidian vaults discovered on this Mac. In an interactive terminal, use `↑` / `↓` and `Enter` to choose a vault. Non-interactive sessions still support number or path input.
+On startup, the shell lists configured vaults plus Obsidian vaults discovered on this Mac. In an interactive terminal, use `↑` / `↓`, or type a number, then press `Enter` to choose a vault. Non-interactive sessions still support number or path input.
 
 Useful commands:
 

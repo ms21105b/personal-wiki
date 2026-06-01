@@ -166,8 +166,9 @@ class LlmWikiShell:
 
     def _choose_vault_with_arrows(self, vaults: list[Path], default_index: int | None) -> int | None:
         selected = (default_index or 1) - 1
-        self.console.print("使用 ↑/↓ 选择 Vault，Enter 确认，q 取消。")
+        self.console.print("使用 ↑/↓ 选择 Vault，或输入数字编号；Enter 确认，q 取消。")
         rendered_lines = 0
+        numeric_buffer = ""
 
         def render() -> None:
             nonlocal rendered_lines
@@ -190,6 +191,16 @@ class LlmWikiShell:
                     if key == "enter":
                         self.console.print()
                         return selected + 1
+                    if key.isdigit():
+                        selected, numeric_buffer = _update_numeric_menu_selection(
+                            selected,
+                            numeric_buffer,
+                            key,
+                            len(vaults),
+                        )
+                        render()
+                        continue
+                    numeric_buffer = ""
                     new_selected = _move_menu_selection(selected, key, len(vaults))
                     if new_selected != selected:
                         selected = new_selected
@@ -525,6 +536,17 @@ def _move_menu_selection(current: int, key: str, count: int) -> int:
     if key == "down":
         return (current + 1) % count
     return current
+
+
+def _update_numeric_menu_selection(current: int, buffer: str, key: str, count: int) -> tuple[int, str]:
+    if not key.isdigit():
+        return current, buffer
+    candidate = f"{buffer}{key}".lstrip("0")
+    if candidate and 1 <= int(candidate) <= count:
+        return int(candidate) - 1, candidate
+    if key != "0" and int(key) <= count:
+        return int(key) - 1, key
+    return current, buffer
 
 
 def _dedupe_paths(paths: Iterable[Path]) -> list[Path]:

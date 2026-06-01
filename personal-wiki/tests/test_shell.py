@@ -4,7 +4,7 @@ from pathlib import Path
 
 from llm_wiki.config import AppConfig, LlmConfig
 from llm_wiki.models import CommitResult, ExtractedNote, IngestResult, PendingNote, QueryNote, V4IngestResult, WikiProposal
-from llm_wiki.shell import LlmWikiShell, _move_menu_selection
+from llm_wiki.shell import LlmWikiShell, _move_menu_selection, _update_numeric_menu_selection
 
 
 class FakeWikiApp:
@@ -328,3 +328,10 @@ def test_move_menu_selection_wraps_for_arrow_keys() -> None:
     assert _move_menu_selection(2, "down", 3) == 0
     assert _move_menu_selection(0, "up", 3) == 2
     assert _move_menu_selection(1, "enter", 3) == 1
+
+
+def test_numeric_menu_selection_accepts_number_keys_and_multi_digit_indexes() -> None:
+    assert _update_numeric_menu_selection(0, "", "1", 12) == (0, "1")
+    assert _update_numeric_menu_selection(0, "1", "0", 12) == (9, "10")
+    assert _update_numeric_menu_selection(0, "1", "3", 12) == (2, "3")
+    assert _update_numeric_menu_selection(0, "", "x", 12) == (0, "")

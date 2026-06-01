@@ -82,7 +82,7 @@ llm-wiki health --vault "/Users/mars/Documents/Obsidian Vault"
 llm-wiki
 ```
 
-启动后会列出配置中的 Vault，以及本机扫描/Spotlight 发现到的 Obsidian Vault。在真实终端里可以用 `↑` / `↓` 选择，按 `Enter` 确认；非交互环境仍然可以输入数字或完整路径。
+启动后会列出配置中的 Vault，以及本机扫描/Spotlight 发现到的 Obsidian Vault。在真实终端里可以用 `↑` / `↓` 选择，也可以输入数字编号，然后按 `Enter` 确认；非交互环境仍然可以输入数字或完整路径。
 
 常用指令：
 
