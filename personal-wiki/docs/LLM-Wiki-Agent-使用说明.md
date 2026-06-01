@@ -1,56 +1,66 @@
-# LLM-Wiki Agent V4 使用说明
+# LLM-Wiki Agent V5 使用说明
 
-这份文档说明如何使用当前 V4 版本的 `llm-wiki`，把 ChatGPT、Claude、DeepSeek、Kimi、豆包等大模型对话中的高价值内容整理进 Obsidian。
+这份文档说明如何使用当前 V5 版本的 `llm-wiki`，把 ChatGPT、Claude、DeepSeek、Kimi、豆包等大模型对话整理成 Obsidian 里的个人 wiki。
 
-V4 的核心思路是：**完整原文可追溯，长对话变成 query，稳定知识进入 concepts，短知识点优先合并，首页由 overview/index 承担。**
+V5 的核心变化是：**不只写入，还要可读、可审、可追溯。**
+它继续使用 V4 的 `raw -> query -> action -> wiki page` 结构，但增强了 review 展示、wiki 页面质量、source 反链、首页导航和 slug 健康检查。
 
 推荐日常流程：
 
 ```text
-llm-wiki -> /edit 或 /file 导入 -> r 审核 -> c 提交 -> 在 wiki/overview.md 或 wiki/index.md 阅读
+llm-wiki -> /edit 或 /file -> r 审核 -> c 提交 -> 读 wiki/overview.md
 ```
 
-## 1. V4 做什么
+## 1. V5 会写到哪里
 
-`llm-wiki` 是一个本地 CLI agent，用来整理你主动选择的大模型对话内容。
-
-V4 会把内容整理到这些位置：
-
-- `raw/sources/`：完整原始输入，保留 Markdown、表格、代码块和长对话。
-- `wiki/queries/`：一次完整对话或一次文件导入的整理结果。
-- `wiki/concepts/`：稳定概念、方法、技术和可复用知识。
-- `wiki/comparisons/`：并列对比，例如 zero-shot vs few-shot。
-- `wiki/synthesis/`：跨多次来源形成的综合判断。
-- `wiki/entities/`：人物、组织、产品、模型、工具。
-- `wiki/sources/`：来源摘要，链接 raw source。
-- `.llm-wiki/inbox/`：V4 待审核内容和 actions。
-
-V4 不做这些事：
-
-- 不自动抓取浏览器里的完整聊天历史。
-- 不自动读取你所有 ChatGPT 对话。
-- 不跳过 review 直接改正式 wiki。
-- 不静默重写旧页面正文；默认追加到 `## 补充与更新`。
-
-## 2. 当前本机路径
-
-项目目录：
-
-```bash
-cd "/Users/mars/Documents/New project/personal-wiki"
-```
-
-默认 Obsidian Vault：
+你的默认 Vault：
 
 ```text
 /Users/mars/Documents/Obsidian Vault
 ```
 
-当前 AI Knowledge 目录：
+主要目录：
 
 ```text
-/Users/mars/Documents/Obsidian Vault/AI Knowledge
+AI Knowledge/
+├── purpose.md
+├── schema.md
+├── raw/sources/          # 完整原始输入
+├── wiki/
+│   ├── overview.md       # 日常阅读首页
+│   ├── index.md          # 全量目录
+│   ├── log.md            # commit 记录
+│   ├── queries/          # 一次完整导入的整理结果
+│   ├── concepts/         # 稳定概念和方法
+│   ├── comparisons/      # 对比
+│   ├── synthesis/        # 综合判断
+│   ├── entities/         # 人物、产品、组织、模型、工具
+│   └── sources/          # source 摘要和反链地图
+└── .llm-wiki/inbox/      # 待审核 query/actions
 ```
+
+最常读的入口：
+
+```text
+AI Knowledge/wiki/overview.md
+AI Knowledge/wiki/index.md
+```
+
+## 2. 第一次或重建结构
+
+进入项目目录：
+
+```bash
+cd "/Users/mars/Documents/New project/personal-wiki"
+```
+
+初始化：
+
+```bash
+llm-wiki init-v4 --vault "/Users/mars/Documents/Obsidian Vault"
+```
+
+虽然命令名仍叫 `init-v4`，但它创建的是 V5 继续沿用的 project-wiki 目录结构。
 
 检查配置：
 
@@ -58,134 +68,58 @@ cd "/Users/mars/Documents/New project/personal-wiki"
 llm-wiki doctor
 ```
 
-检查命令：
+检查 V5 wiki 质量：
 
 ```bash
-llm-wiki --help
+llm-wiki health --vault "/Users/mars/Documents/Obsidian Vault"
 ```
 
-V4 相关命令应包括：
+## 3. 最快日常用法
 
-```text
-init-v4
-migrate-v4
-rebuild
-ingest --v4
-review --v4
-commit --v4
-```
-
-## 3. 第一次初始化 V4
-
-如果 Vault 还没有 V4 结构，运行：
-
-```bash
-llm-wiki init-v4 --vault "/Users/mars/Documents/Obsidian Vault"
-```
-
-它会创建：
-
-```text
-AI Knowledge/
-├── purpose.md
-├── schema.md
-├── raw/
-│   ├── sources/
-│   └── assets/
-├── wiki/
-│   ├── overview.md
-│   ├── index.md
-│   ├── log.md
-│   ├── queries/
-│   ├── concepts/
-│   ├── comparisons/
-│   ├── synthesis/
-│   ├── entities/
-│   └── sources/
-└── .llm-wiki/
-    ├── inbox/
-    └── history/
-```
-
-你的当前 Vault 已经清理为 V4 主结构，日常不需要再使用旧的 `Atomic/`、`Packs/`、`Topics/`。
-
-## 4. 最快日常用法
-
-启动交互模式：
+启动：
 
 ```bash
 llm-wiki
 ```
 
-选择你的 Vault 后，常用指令如下：
+常用指令：
 
 ```text
-/edit        打开临时 Markdown，适合整段 ChatGPT/Claude/DeepSeek 对话
-/file PATH   从已有 .md/.txt 文件导入
-/i           输入短知识点，优先合并到已有 wiki 页面
-r            review 本次会话 pending
-ra           review 当前 Vault 全部 pending
-c            commit 本次会话 pending
-ca           commit 当前 Vault 全部 pending
-vault        切换 Vault
+/edit        打开临时 Markdown，适合整段长对话
+/file PATH   导入已有 .md 或 .txt 文件
+/i           输入短知识点，优先追加到已有页面
+r            只审核本次会话新增 pending
+ra           审核当前 Vault 全部 pending
+c            提交本次会话 pending
+ca           提交当前 Vault 全部 pending
 doctor       检查配置和依赖
-help         查看帮助
+vault        切换 Vault
 q            退出
 ```
 
 一句话记忆：
 
 ```text
-长内容用 /edit 或 /file，短知识点用 /i，看结果用 r，确认入库用 c。
+长内容 /edit，已有文件 /file，短补充 /i，先 r 看清楚，再 c 入库。
 ```
 
-## 5. 整理完整对话
+## 4. 整理完整 ChatGPT 对话
 
-推荐用 `/edit`。
-
-在 `llm-wiki` shell 中输入：
+在 shell 中输入：
 
 ```text
 /edit
 ```
 
-系统会打开一个临时 Markdown 文件。你把完整对话粘进去，保存并关闭编辑器。
+系统会打开临时 Markdown 文件。把完整对话粘进去，保存并关闭编辑器。
 
 适合 `/edit` 的内容：
 
-- 完整 ChatGPT 回答。
-- 带 Markdown 表格的解释。
-- 带代码块的长回复。
+- 长 ChatGPT/Claude/DeepSeek 回答。
+- 带 Markdown 表格的回答。
+- 带代码块的技术说明。
 - 多轮对话总结。
-- 不适合直接粘到终端的大段文本。
-
-整理完成后：
-
-```text
-r
-c
-y
-```
-
-提交后通常会生成或更新：
-
-```text
-AI Knowledge/raw/sources/
-AI Knowledge/wiki/queries/
-AI Knowledge/wiki/sources/
-AI Knowledge/wiki/overview.md
-AI Knowledge/wiki/index.md
-```
-
-## 6. 从文件导入
-
-如果你已经把对话保存为 Markdown 或 txt 文件，用 `/file`。
-
-示例：
-
-```text
-/file /Users/mars/Desktop/chat.md
-```
+- 不适合直接粘进终端的大段文本。
 
 然后：
 
@@ -195,7 +129,30 @@ c
 y
 ```
 
-命令行模式也可以：
+V5 会生成：
+
+- `raw/sources/`：完整原文。
+- `wiki/queries/`：本次对话的整理记录。
+- `.llm-wiki/inbox/actions/`：待审核的新建或追加建议。
+- commit 后正式进入 `wiki/concepts/`、`wiki/synthesis/` 等页面。
+
+## 5. 从文件导入
+
+如果你已经把内容保存为文件：
+
+```text
+/file /Users/mars/Desktop/chat.md
+```
+
+再执行：
+
+```text
+r
+c
+y
+```
+
+命令行模式：
 
 ```bash
 llm-wiki ingest --v4 \
@@ -205,286 +162,210 @@ llm-wiki ingest --v4 \
   --model gpt-4o
 ```
 
-审核：
+## 6. 输入短知识点
 
-```bash
-llm-wiki review --v4 --vault "/Users/mars/Documents/Obsidian Vault"
-```
-
-提交全部 pending：
-
-```bash
-llm-wiki commit --v4 --vault "/Users/mars/Documents/Obsidian Vault" --all
-```
-
-## 7. 输入短知识点
-
-短知识点用 `/i`。
+短内容用：
 
 ```text
 /i
 ```
 
-输入内容后，用：
+输入后用：
 
 ```text
 /done
 ```
 
-取消本次输入：
+取消：
 
 ```text
 /cancel
 ```
 
-V4 会优先尝试把短内容合并到已有页面，例如：
-
-```text
-wiki/concepts/
-wiki/comparisons/
-wiki/synthesis/
-wiki/entities/
-```
-
-如果只有一个高置信目标，它会生成 append action。commit 后内容会追加到目标页的：
+V5 会优先查找已有正式 wiki 页面。如果有唯一高置信匹配，会生成 `append` action；如果没有，就生成 `create` action。提交时，append 只写入目标页的：
 
 ```text
 ## 补充与更新
 ```
 
-这样可以减少零碎小 note。
+不会静默重写旧正文。
 
-命令行短输入：
+## 7. 如何审核
 
-```bash
-llm-wiki ingest --v4 --short \
-  --vault "/Users/mars/Documents/Obsidian Vault" \
-  --input-file "/Users/mars/Desktop/short.md" \
-  --platform chatgpt \
-  --model gpt-4o
-```
-
-## 8. Review 和 Commit
-
-交互模式里：
+交互模式中：
 
 ```text
-r    查看本次会话 pending
-ra   查看当前 Vault 所有 pending
-c    提交本次会话 pending
-ca   提交当前 Vault 全部 pending
+r
 ```
 
-命令行查看 pending：
+只看本次会话新增内容。
+
+```text
+ra
+```
+
+查看所有历史 pending。
+
+CLI：
 
 ```bash
 llm-wiki review --v4 --vault "/Users/mars/Documents/Obsidian Vault"
 ```
 
-JSON 输出：
+V5 review 会按 source 分组，让你看到：
 
-```bash
-llm-wiki review --v4 --vault "/Users/mars/Documents/Obsidian Vault" --json
+- 这次导入的 query 是什么。
+- 哪些页面会被创建。
+- 哪些旧页面会被追加。
+- 每条 action 的置信度。
+- 是否有 quality warnings。
+
+如果看到 `meta-instruction`、`empty-definition`、`empty-scenarios` 等高风险 warning，commit 会默认阻止，避免把低质量内容写进正式 wiki。
+
+## 8. 如何提交
+
+交互模式：
+
+```text
+c
+y
 ```
 
-按 ID 提交：
+提交本次会话 pending。
 
-```bash
-llm-wiki commit --v4 \
-  --vault "/Users/mars/Documents/Obsidian Vault" \
-  --ids 1,2
+```text
+ca
+y
 ```
 
-提交全部：
+提交当前 Vault 全部 pending，适合清理历史待审核内容。
+
+CLI：
 
 ```bash
-llm-wiki commit --v4 \
-  --vault "/Users/mars/Documents/Obsidian Vault" \
-  --all
+llm-wiki commit --v4 --vault "/Users/mars/Documents/Obsidian Vault" --all
 ```
 
-## 9. 阅读整理结果
+提交后会更新：
 
-V4 的主要入口是：
+- `wiki/overview.md`
+- `wiki/index.md`
+- `wiki/sources/`
+- `wiki/log.md`
+- `AI 知识整理.base`
+
+## 9. 读哪里
+
+日常阅读从这里开始：
 
 ```text
 AI Knowledge/wiki/overview.md
+```
+
+它会展示：
+
+- 最近整理。
+- 核心主线。
+- 对比与综合。
+- 最近更新来源。
+- 开放问题。
+
+查全量目录：
+
+```text
 AI Knowledge/wiki/index.md
 ```
 
-`overview.md` 用来看当前知识地图：
+追溯来源：
 
-- 最近整理。
-- 核心概念。
-- 对比与综合。
-- 开放问题。
+```text
+AI Knowledge/wiki/sources/
+AI Knowledge/raw/sources/
+```
 
-`index.md` 是完整目录：
+`wiki/sources/{id}.md` 会列出该 source 贡献了哪些 query、concept、synthesis 等页面；`raw/sources/{id}.md` 保留完整原文。
 
-- Queries
-- Concepts
-- Comparisons
-- Synthesis
-- Entities
-- Sources
+## 10. 健康检查和 slug 修复
 
-如果你觉得 overview/index 没刷新，可以运行：
+检查当前 wiki：
+
+```bash
+llm-wiki health --vault "/Users/mars/Documents/Obsidian Vault"
+```
+
+输出内容包括：
+
+- 不可读 slug，例如 `u5de5-u5177...`。
+- 空章节页面。
+- 缺少 source 链接的正式页面。
+- 没有反链的 source summary。
+
+机器可读：
+
+```bash
+llm-wiki health --vault "/Users/mars/Documents/Obsidian Vault" --json
+```
+
+预览 slug 修复：
+
+```bash
+llm-wiki rebuild --vault "/Users/mars/Documents/Obsidian Vault" --slugs --json
+```
+
+确认无误后应用：
+
+```bash
+llm-wiki rebuild --vault "/Users/mars/Documents/Obsidian Vault" --slugs --apply
+```
+
+默认是 dry-run，只有加 `--apply` 才会重命名文件并修复 wiki links。
+
+## 11. 重建索引
+
+如果你手动改了 wiki 页面，可以运行：
 
 ```bash
 llm-wiki rebuild --vault "/Users/mars/Documents/Obsidian Vault"
 ```
 
-## 10. V4 目录解释
+它会重建 overview、index、source summaries 和 Base 文件。
 
-当前应保留的结构：
+## 12. 常见问题
 
-```text
-AI Knowledge/
-├── purpose.md
-├── schema.md
-├── AI 知识整理.base
-├── .llm-wiki/
-├── raw/
-└── wiki/
-```
+### `/edit` 打开后终端没反应
 
-不要再把下面这些旧目录作为日常入口：
+这是正常的。`llm-wiki` 正在等待编辑器关闭。你需要在打开的 Markdown 文件里粘贴内容，保存，然后关闭窗口，终端才会继续处理。
 
-```text
-Atomic/
-Packs/
-Sources/
-Topics/
-_Inbox/
-```
+### 为什么 commit 被阻止
 
-这些是 V3 时代结构。你的 Vault 已经清理过，V4 正常使用不需要它们。
+通常是 action 有 high-risk quality warning，例如：
 
-## 11. 从 V3 迁移
+- 正文是 “Create a new concept page...” 这类元指令。
+- 新建页面关键章节为空。
+- 内容太短。
 
-如果以后另一个 Vault 还保留 V3 结构，先 dry run：
+这类内容应该先重新 ingest 或手动修正 pending action。
 
-```bash
-llm-wiki migrate-v4 \
-  --vault "/path/to/Vault" \
-  --dry-run
-```
+### 为什么仍然有 `--v4`
 
-确认后再 apply：
+V5 沿用 V4 的目录和命令 flag。可以理解为：`--v4` 代表 project-wiki 工作流，V5 是该工作流的质量升级版。
 
-```bash
-llm-wiki migrate-v4 \
-  --vault "/path/to/Vault" \
-  --apply
-```
+### 旧的 Atomic/Packs/Topics 还用吗
 
-迁移规则：
+日常不用。当前主结构是：
 
 ```text
-Packs/       -> wiki/queries/
-Atomic/      -> wiki/concepts/
-Sources/     -> raw/sources/ + wiki/sources/
-Topics/      -> 不作为 V4 主结构使用
+raw/
+wiki/
+.llm-wiki/
 ```
 
-V4 migration 默认复制旧文件，不删除旧数据。你的当前 Vault 已经手动清理了 V3 残留，所以日常不需要再跑迁移。
+旧目录只为兼容历史迁移或旧脚本保留。
 
-## 12. 配置模型
+## 13. 实用习惯
 
-查看配置：
-
-```bash
-llm-wiki doctor
-```
-
-DeepSeek 示例：
-
-```bash
-llm-wiki config \
-  --api-key '${ENV:DEEPSEEK_API_KEY}' \
-  --model deepseek-v4-flash \
-  --base-url https://api.deepseek.com/v1 \
-  --vault "/Users/mars/Documents/Obsidian Vault"
-```
-
-也可以使用 preset：
-
-```bash
-llm-wiki config --preset deepseek --vault "/Users/mars/Documents/Obsidian Vault"
-llm-wiki config --preset openai --vault "/Users/mars/Documents/Obsidian Vault"
-llm-wiki config --preset kimi --vault "/Users/mars/Documents/Obsidian Vault"
-llm-wiki config --preset doubao --vault "/Users/mars/Documents/Obsidian Vault"
-```
-
-不要把真实 API key 写进文档或 GitHub。推荐使用环境变量。
-
-## 13. 常见问题
-
-### 终端粘贴长 Markdown 很危险怎么办？
-
-用 `/edit`，不要直接把大段表格、代码块、shell 命令粘进终端。
-
-### 整理后我应该打开哪里？
-
-优先打开：
-
-```text
-AI Knowledge/wiki/overview.md
-```
-
-需要完整目录时打开：
-
-```text
-AI Knowledge/wiki/index.md
-```
-
-### 为什么短内容没有生成新 note？
-
-这是 V4 的目标。短知识点优先变成 append action，合并到已有页面，避免碎片化。
-
-### `.llm-wiki/inbox/` 里有东西可以删吗？
-
-不要手动删。它是 pending 区。先用：
-
-```bash
-llm-wiki review --v4 --vault "/Users/mars/Documents/Obsidian Vault"
-```
-
-确认后用 commit。
-
-### raw/sources 可以删吗？
-
-不建议。这里保存完整原文，是可追溯性的根。
-
-### 旧的 V1/V2/V3 CLI 还能用吗？
-
-代码仍保留兼容命令，但日常建议统一使用 V4：
-
-```bash
-llm-wiki ingest --v4 ...
-llm-wiki review --v4 ...
-llm-wiki commit --v4 ...
-```
-
-旧的非 V4 `ingest/review/commit` 只建议用于调试或旧脚本兼容。
-
-## 14. 推荐工作习惯
-
-- 完整对话：用 `/edit`。
-- 已保存文件：用 `/file PATH`。
-- 一两句话知识点：用 `/i`。
-- 每次 commit 前先 `r` 看一下。
-- 不要把所有聊天都入库，只整理以后会复用的内容。
-- 多看 `wiki/overview.md`，少从文件夹里随机翻。
-- 如果页面变乱，先整理 `concepts/` 和 `synthesis/`，不要继续增加碎片。
-
-最短流程：
-
-```text
-llm-wiki
-/edit
-r
-c
-y
-q
-```
+- 一次导入一个完整问题或主题，不要把完全无关的多段对话混在一起。
+- 长对话优先 `/edit`，不要直接粘终端。
+- `r` 时重点看 action 是 `create` 还是 `append`。
+- 提交后先读 `overview.md`，再进入具体 concept。
+- 每隔一段时间跑一次 `health`，清理空章节和不可读 slug。

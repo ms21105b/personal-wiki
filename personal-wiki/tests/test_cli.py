@@ -99,10 +99,46 @@ def test_cli_init_v4_creates_karpathy_tree(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 0
-    assert "V4 wiki initialized" in result.output
+    assert "V5 wiki initialized" in result.output
     assert (vault / "AI Knowledge" / "purpose.md").exists()
     assert (vault / "AI Knowledge" / "schema.md").exists()
     assert (vault / "AI Knowledge" / "wiki" / "overview.md").exists()
+
+
+def test_cli_health_reports_v5_wiki_issues(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    unreadable = vault / "AI Knowledge" / "wiki" / "concepts" / "u5de5-u5177.md"
+    unreadable.parent.mkdir(parents=True)
+    unreadable.write_text("---\ntitle: 工具\ntype: concept\nreview_state: approved\n---\n\n# 工具\n")
+
+    result = runner.invoke(
+        app,
+        ["health", "--vault", str(vault), "--json"],
+        env={"LLM_WIKI_CONFIG_DIR": str(tmp_path / "config")},
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["unreadable_slugs"] == ["AI Knowledge/wiki/concepts/u5de5-u5177.md"]
+
+
+def test_cli_rebuild_slugs_defaults_to_dry_run(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    unreadable = vault / "AI Knowledge" / "wiki" / "concepts" / "u5de5-u5177.md"
+    unreadable.parent.mkdir(parents=True)
+    unreadable.write_text("---\ntitle: 工具\ntype: concept\nreview_state: approved\n---\n\n# 工具\n")
+
+    result = runner.invoke(
+        app,
+        ["rebuild", "--vault", str(vault), "--slugs", "--json"],
+        env={"LLM_WIKI_CONFIG_DIR": str(tmp_path / "config")},
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["dry_run"] is True
+    assert payload["renames"][0]["to"].endswith("工具.md")
+    assert unreadable.exists()
 
 
 def test_cli_vaults_lists_discovered_vault_paths(tmp_path: Path) -> None:
@@ -230,6 +266,10 @@ def test_cli_v4_ingest_review_commit_from_json(tmp_path: Path) -> None:
                         "action": "create",
                         "confidence": "high",
                         "summary": "Tool design affects agent reliability.",
+                        "definition": "Tool design means shaping tool contracts so agents can call them reliably.",
+                        "scenarios": "Building agent systems that use external tools.",
+                        "mechanism": "Keep responsibilities focused and make failures readable.",
+                        "boundaries": "It does not remove the need to test tool behavior.",
                         "rationale": "No existing page in this fixture.",
                         "source_excerpt": "Tool design affects agent reliability.",
                     }

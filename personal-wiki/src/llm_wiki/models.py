@@ -125,8 +125,19 @@ class WikiProposal(BaseModel):
     action: str
     confidence: str = "medium"
     summary: str
+    definition: str = ""
+    scenarios: str = ""
+    mechanism: str = ""
+    boundaries: str = ""
     rationale: str = ""
     source_excerpt: str
+
+    @field_validator("definition", "scenarios", "mechanism", "boundaries", mode="before")
+    @classmethod
+    def normalize_optional_text_field(cls, value: Any) -> str | Any:
+        if isinstance(value, list):
+            return "\n".join(str(item).strip() for item in value if str(item).strip())
+        return value
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -167,6 +178,11 @@ class PendingNote(BaseModel):
     tags: list[str] = Field(default_factory=list)
     related: list[str] = Field(default_factory=list)
     merge_candidates: list[dict[str, object]] = Field(default_factory=list)
+    source_note: str = ""
+    action: str = ""
+    confidence: str = ""
+    source_excerpt: str = ""
+    quality_warnings: list[str] = Field(default_factory=list)
 
     model_config = {"arbitrary_types_allowed": True}
 

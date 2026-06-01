@@ -109,13 +109,13 @@ def doctor() -> None:
 def init_v4(
     vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
 ) -> None:
-    """Initialize the Karpathy-style V4 wiki tree."""
+    """Initialize the V5-compatible Karpathy-style wiki tree."""
     try:
         root = LlmWikiApp().init_v4(vault=vault)
     except Exception as exc:
         console.print(str(exc), style="red")
         raise typer.Exit(1) from exc
-    console.print(f"V4 wiki initialized at {root}")
+    console.print(f"V5 wiki initialized at {root}")
 
 
 @app.command()
@@ -134,8 +134,8 @@ def ingest(
         "--from-json",
         help="Use a strict JSON extracted-notes fixture instead of calling a live LLM.",
     ),
-    v4: bool = typer.Option(False, "--v4", help="Use the V4 Karpathy-style wiki workflow."),
-    short: bool = typer.Option(False, "--short", help="Treat input as a short V4 update."),
+    v4: bool = typer.Option(False, "--v4", help="Use the V5/V4 Karpathy-style wiki workflow."),
+    short: bool = typer.Option(False, "--short", help="Treat input as a short V5/V4 update."),
     as_json: bool = typer.Option(False, "--json", help="Output ingest result as machine-readable JSON."),
 ) -> None:
     """Paste a conversation fragment and write pending notes to _Inbox."""
@@ -233,7 +233,7 @@ def ingest(
 @app.command()
 def review(
     vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
-    v4: bool = typer.Option(False, "--v4", help="Review V4 pending query notes and actions."),
+    v4: bool = typer.Option(False, "--v4", help="Review V5/V4 pending query notes and actions."),
     kind_filter: Optional[str] = typer.Option(None, "--type", help="Filter V4 pending kind."),
     as_json: bool = typer.Option(False, "--json", help="Output pending notes as machine-readable JSON."),
 ) -> None:
@@ -256,6 +256,10 @@ def review(
             )
         )
         return
+    if v4:
+        _print_v4_pending(pending)
+        return
+
     table = Table(title="Pending LLM-Wiki Notes")
     table.add_column("ID")
     table.add_column("Title")
@@ -284,13 +288,43 @@ def review(
         )
 
 
+def _print_v4_pending(pending: list) -> None:
+    if not pending:
+        console.print("Pending LLM-Wiki V5 items: none")
+        return
+    by_source: dict[str, list] = {}
+    for item in pending:
+        by_source.setdefault(item.source_note or "(unknown source)", []).append(item)
+    for source_note, items in by_source.items():
+        console.print(f"\n[bold]Source[/bold]: {source_note}")
+        table = Table(title="V5 Pending Review")
+        table.add_column("ID", width=4)
+        table.add_column("Kind", width=12)
+        table.add_column("Action", width=8)
+        table.add_column("Target")
+        table.add_column("Confidence", width=10)
+        table.add_column("Summary", overflow="fold")
+        table.add_column("Warnings", overflow="fold")
+        for item in items:
+            table.add_row(
+                str(item.id),
+                item.kind,
+                item.action or "-",
+                item.title,
+                item.confidence or "-",
+                item.summary,
+                ", ".join(item.quality_warnings) or "-",
+            )
+        console.print(table)
+
+
 @app.command()
 def commit(
     vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
     ids: Optional[str] = typer.Option(None, "--ids", help="Comma-separated review IDs."),
     all_notes: bool = typer.Option(False, "--all", help="Commit all pending notes."),
     resolve_merges: bool = typer.Option(False, help="Update existing notes with confirmed links."),
-    v4: bool = typer.Option(False, "--v4", help="Commit V4 pending query notes and actions."),
+    v4: bool = typer.Option(False, "--v4", help="Commit V5/V4 pending query notes and actions."),
     as_json: bool = typer.Option(False, "--json", help="Output commit result as machine-readable JSON."),
 ) -> None:
     """Approve pending notes and move them into the formal wiki."""
@@ -344,10 +378,43 @@ def migrate_v4(
 @app.command("rebuild")
 def rebuild(
     vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
+    slugs: bool = typer.Option(False, "--slugs", help="Plan or apply unreadable slug repairs."),
+    apply: bool = typer.Option(False, "--apply", help="Apply slug repairs. Defaults to dry-run."),
+    as_json: bool = typer.Option(False, "--json", help="Output rebuild result as machine-readable JSON."),
 ) -> None:
-    """Regenerate V4 overview, index, log scaffolding, and Base file."""
-    LlmWikiApp().rebuild_v4(vault=vault)
-    console.print("Rebuilt V4 wiki overview, index, and Base.")
+    """Regenerate V5 overview, index, source summaries, and Base file."""
+    wiki_app = LlmWikiApp()
+    if slugs:
+        result = wiki_app.rebuild_slugs_v4(vault=vault, dry_run=not apply, apply=apply)
+        if as_json:
+            typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        console.print("Slug repair dry run." if result["dry_run"] else "Slug repair applied.")
+        for item in result["renames"]:
+            console.print(f"- {item['from']} -> {item['to']}")
+        return
+    wiki_app.rebuild_v4(vault=vault)
+    if as_json:
+        typer.echo(json.dumps({"rebuilt": True}, ensure_ascii=False, indent=2))
+        return
+    console.print("Rebuilt V5 wiki overview, index, source summaries, and Base.")
+
+
+@app.command("health")
+def health(
+    vault: Optional[Path] = typer.Option(None, "--vault", help="Target Obsidian vault."),
+    as_json: bool = typer.Option(False, "--json", help="Output health report as machine-readable JSON."),
+) -> None:
+    """Report V5 wiki quality issues without modifying the Vault."""
+    result = LlmWikiApp().health_v4(vault=vault)
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    console.print("LLM-Wiki V5 health")
+    for key, values in result.items():
+        console.print(f"- {key}: {len(values)}")
+        for value in values[:10]:
+            console.print(f"  - {value}")
 
 
 def _read_until_end() -> str:

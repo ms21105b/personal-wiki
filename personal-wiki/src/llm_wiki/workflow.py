@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -294,8 +295,8 @@ class LlmWikiApp:
             (root / rel).mkdir(parents=True, exist_ok=True)
         _write_text_if_missing(root / "purpose.md", _default_purpose())
         _write_text_if_missing(root / "schema.md", _default_schema())
-        _write_text_if_missing(root / "wiki" / "overview.md", "# Overview\n\nV4 wiki overview will be rebuilt from approved pages.\n")
-        _write_text_if_missing(root / "wiki" / "index.md", "# Index\n\nV4 wiki index will be rebuilt from approved pages.\n")
+        _write_text_if_missing(root / "wiki" / "overview.md", "# Overview\n\nV5 wiki overview will be rebuilt from approved pages.\n")
+        _write_text_if_missing(root / "wiki" / "index.md", "# Index\n\nV5 wiki index will be rebuilt from approved pages.\n")
         _write_text_if_missing(root / "wiki" / "log.md", "# Log\n")
         config_path = root / ".llm-wiki" / "config.json"
         if not config_path.exists():
@@ -451,11 +452,13 @@ class LlmWikiApp:
                 summary = _section_excerpt(body, "更新内容")
                 tags: list[str] = []
                 related = [str(metadata.get("target_path", ""))]
+                source_excerpt = _section_excerpt(body, "来源摘录").lstrip("> ").strip()
             else:
                 title = str(metadata.get("title", path.stem))
                 summary = _section_excerpt(body, "一句话结论")
                 tags = list(metadata.get("tags", []))
                 related = [str(topic) for topic in metadata.get("topics", [])]
+                source_excerpt = _section_excerpt(body, "来源")
             pending.append(
                 PendingNote(
                     id=index,
@@ -466,6 +469,11 @@ class LlmWikiApp:
                     tags=tags,
                     related=related,
                     merge_candidates=[],
+                    source_note=str(metadata.get("source_note", "")),
+                    action=str(metadata.get("action", "")),
+                    confidence=str(metadata.get("confidence", "")),
+                    source_excerpt=source_excerpt,
+                    quality_warnings=list(metadata.get("quality_warnings", [])),
                 )
             )
         return pending
@@ -488,6 +496,15 @@ class LlmWikiApp:
                 raise ValueError(f"Invalid pending note id(s): {joined}")
         if not selected_ids:
             return CommitResult(committed=0)
+
+        blocked = [
+            item
+            for item in pending
+            if item.id in selected_ids and _has_high_risk_warning(item.quality_warnings)
+        ]
+        if blocked:
+            titles = ", ".join(item.title for item in blocked)
+            raise ValueError(f"Cannot commit V4 item(s) with high-risk quality warnings: {titles}")
 
         committed_paths: list[Path] = []
         source_paths: set[Path] = set()
@@ -843,6 +860,7 @@ class LlmWikiApp:
             "target_path": f"AI Knowledge/wiki/{folder}/{target_slug}.md",
             "action": proposal.action,
             "confidence": proposal.confidence,
+            "quality_warnings": _proposal_quality_warnings(proposal),
         }
         write_markdown(path, metadata, self._v4_action_body(proposal))
         return path
@@ -873,6 +891,7 @@ class LlmWikiApp:
             "target_path": _vault_relative(vault, target_path),
             "action": proposal.action,
             "confidence": proposal.confidence,
+            "quality_warnings": _proposal_quality_warnings(proposal),
         }
         write_markdown(path, metadata, self._v4_action_body(proposal))
         return path
@@ -902,6 +921,10 @@ class LlmWikiApp:
             return None
         _, action_body = read_markdown(action_path)
         summary = _section_excerpt(action_body, "更新内容")
+        definition = _section_excerpt(action_body, "核心定义") or summary
+        scenarios = _section_excerpt(action_body, "适用场景")
+        mechanism = _section_excerpt(action_body, "方法或机制")
+        boundaries = _section_excerpt(action_body, "边界与误区")
         source_excerpt = _section_excerpt(action_body, "来源摘录").lstrip("> ").strip()
         source_id = _v4_source_id_from_link(metadata.get("source_note"))
         source_link = f"[[wiki/sources/{source_id}]]" if source_id else ""
@@ -915,8 +938,17 @@ class LlmWikiApp:
                 "created": self._today(),
                 "updated": self._today(),
                 "tags": [],
+                "quality_warnings": list(metadata.get("quality_warnings", [])),
             }
-            body = self._new_v4_target_body(str(metadata.get("target_title", target.stem)), summary, source_link, raw_link)
+            body = self._new_v4_target_body(
+                str(metadata.get("target_title", target.stem)),
+                definition,
+                scenarios,
+                mechanism,
+                boundaries,
+                source_link,
+                raw_link,
+            )
             write_markdown(target, target_meta, body)
         else:
             target_meta, target_body = read_markdown(target)
@@ -927,17 +959,29 @@ class LlmWikiApp:
         action_path.unlink(missing_ok=True)
         return target
 
-    def _new_v4_target_body(self, title: str, summary: str, source_link: str, raw_link: str) -> str:
+    def _new_v4_target_body(
+        self,
+        title: str,
+        definition: str,
+        scenarios: str,
+        mechanism: str,
+        boundaries: str,
+        source_link: str,
+        raw_link: str,
+    ) -> str:
         return f"""# {title}
 
 ## 核心定义
-{summary}
+{definition}
 
 ## 适用场景
+{scenarios}
 
 ## 方法或机制
+{mechanism}
 
 ## 边界与误区
+{boundaries}
 
 ## 相关来源
 - {source_link}
@@ -981,25 +1025,84 @@ class LlmWikiApp:
             write_markdown(source_summary, summary_meta, summary_body)
         if final_raw.exists():
             source_path.unlink(missing_ok=True)
-            return
-        metadata["review_state"] = "approved"
-        metadata["updated"] = self._today()
-        write_markdown(source_path, metadata, body)
-        final_raw.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source_path), str(final_raw))
+        else:
+            metadata["review_state"] = "approved"
+            metadata["updated"] = self._today()
+            write_markdown(source_path, metadata, body)
+            final_raw.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source_path), str(final_raw))
+        self._write_v4_source_summary(vault, source_id)
+
+    def _write_v4_source_summary(self, vault: Path, source_id: str) -> None:
+        source_summary = vault / "AI Knowledge" / "wiki" / "sources" / f"{source_id}.md"
+        raw_source = vault / "AI Knowledge" / "raw" / "sources" / f"{source_id}.md"
+        summary_meta: dict[str, Any] = {
+            "title": f"Source {source_id}",
+            "type": "source-summary",
+            "created": self._today(),
+            "updated": self._today(),
+            "review_state": "approved",
+            "raw_source": f"[[raw/sources/{source_id}]]",
+        }
+        if raw_source.exists():
+            raw_meta, _ = read_markdown(raw_source)
+            summary_meta.update(
+                {
+                    "source_platform": raw_meta.get("source_platform", raw_meta.get("platform", "")),
+                    "source_model": raw_meta.get("source_model", raw_meta.get("model", "")),
+                    "created": raw_meta.get("created", summary_meta["created"]),
+                }
+            )
+        links = self._v4_pages_for_source(vault, source_id)
+        body = "\n".join(
+            [
+                f"# Source {source_id}",
+                "",
+                "## 来源摘要",
+                "由 LLM-Wiki V5 自动维护的来源地图。",
+                "",
+                "## 贡献的知识",
+                *_list_lines(links),
+                "",
+                "## 链接到的页面",
+                *_list_lines(links),
+                "",
+                "## Raw Source",
+                f"- [[raw/sources/{source_id}]]",
+                "",
+            ]
+        )
+        write_markdown(source_summary, summary_meta, body)
+
+    def _v4_pages_for_source(self, vault: Path, source_id: str) -> list[str]:
+        root = vault / "AI Knowledge" / "wiki"
+        links: list[str] = []
+        for rel in ["queries", "concepts", "comparisons", "synthesis", "entities"]:
+            for path in sorted((root / rel).glob("*.md")):
+                metadata, body = read_markdown(path)
+                if source_id not in json.dumps(metadata, ensure_ascii=False) and source_id not in body:
+                    continue
+                title = str(metadata.get("title", path.stem))
+                link_rel = path.relative_to(vault / "AI Knowledge").with_suffix("")
+                links.append(f"[[{link_rel}|{title}]]")
+        return links
 
     def rebuild_v4(self, *, vault: Path | None) -> None:
         vault_path = self._resolve_vault(vault)
         root = vault_path / "AI Knowledge"
         self.init_v4(vault=vault_path)
-        lines = ["# Overview", "", "## 当前知识地图", "由 LLM-Wiki V4 根据已批准页面自动维护。", ""]
+        for raw_source in sorted((root / "raw" / "sources").glob("*.md")):
+            self._write_v4_source_summary(vault_path, raw_source.stem)
+        lines = ["# Overview", "", "## 当前知识地图", "由 LLM-Wiki V5 根据已批准页面自动维护。", ""]
         query_links = self._v4_links(root / "wiki" / "queries")
         concept_links = self._v4_links(root / "wiki" / "concepts")
         comparison_links = self._v4_links(root / "wiki" / "comparisons")
         synthesis_links = self._v4_links(root / "wiki" / "synthesis")
-        lines.extend(["## 最近整理", *query_links[:10], ""])
-        lines.extend(["## 核心概念", *concept_links[:20], ""])
-        lines.extend(["## 对比与综合", *(comparison_links + synthesis_links)[:20], ""])
+        source_links = self._v4_links(root / "wiki" / "sources")
+        lines.extend(_section_lines("最近整理", query_links[:10], empty="暂无已提交 query。"))
+        lines.extend(_section_lines("核心主线", concept_links[:20], empty="暂无核心概念。"))
+        lines.extend(_section_lines("对比与综合", (comparison_links + synthesis_links)[:20], empty="暂无对比或综合页面。"))
+        lines.extend(_section_lines("最近更新来源", source_links[:10], empty="暂无来源摘要。"))
         lines.extend(["## 开放问题", "- 从 query notes 的后续问题中继续整理。", ""])
         (root / "wiki" / "overview.md").write_text("\n".join(lines).rstrip() + "\n")
 
@@ -1012,18 +1115,80 @@ class LlmWikiApp:
             ("Entities", "entities"),
             ("Sources", "sources"),
         ]:
-            index_lines.extend([f"## {heading}", *self._v4_links(root / "wiki" / folder), ""])
+            index_lines.extend(_section_lines(heading, self._v4_links(root / "wiki" / folder), empty="暂无。"))
         (root / "wiki" / "index.md").write_text("\n".join(index_lines).rstrip() + "\n")
         self._write_base(vault_path)
 
     def _v4_links(self, folder: Path) -> list[str]:
         links: list[str] = []
-        for path in sorted(folder.glob("*.md")):
+        for path in sorted(folder.glob("*.md"), key=_updated_sort_key, reverse=True):
             metadata, _ = read_markdown(path)
             title = str(metadata.get("title", path.stem))
             rel = path.relative_to(folder.parents[1])
             links.append(f"- [[{rel.with_suffix('')}|{title}]]")
-        return links or ["- "]
+        return links
+
+    def health_v4(self, *, vault: Path | None) -> dict[str, Any]:
+        vault_path = self._resolve_vault(vault)
+        root = vault_path / "AI Knowledge"
+        unreadable = [
+            _vault_relative(vault_path, path)
+            for path in sorted((root / "wiki").glob("**/*.md"))
+            if _is_unreadable_slug(path.stem)
+        ]
+        empty_sections: list[str] = []
+        source_without_backlinks: list[str] = []
+        missing_sources: list[str] = []
+        for path in sorted((root / "wiki").glob("**/*.md")):
+            metadata, body = read_markdown(path)
+            page_type = str(metadata.get("type", ""))
+            if page_type in {"concept", "comparison", "synthesis", "entity"}:
+                for heading in ["核心定义", "适用场景", "方法或机制", "边界与误区"]:
+                    if not _section_excerpt(body, heading).strip():
+                        empty_sections.append(f"{_vault_relative(vault_path, path)}#{heading}")
+                if "raw/sources/" not in body and "wiki/sources/" not in body:
+                    missing_sources.append(_vault_relative(vault_path, path))
+            if page_type == "source-summary":
+                links = self._v4_pages_for_source(vault_path, path.stem)
+                if not links:
+                    source_without_backlinks.append(_vault_relative(vault_path, path))
+        return {
+            "unreadable_slugs": unreadable,
+            "empty_sections": empty_sections,
+            "missing_sources": missing_sources,
+            "source_without_backlinks": source_without_backlinks,
+        }
+
+    def rebuild_slugs_v4(self, *, vault: Path | None, dry_run: bool = True, apply: bool = False) -> dict[str, Any]:
+        vault_path = self._resolve_vault(vault)
+        root = vault_path / "AI Knowledge"
+        renames: list[dict[str, str]] = []
+        for path in sorted((root / "wiki").glob("**/*.md")):
+            if not _is_unreadable_slug(path.stem):
+                continue
+            metadata, _ = read_markdown(path)
+            title = str(metadata.get("title", path.stem))
+            target = path.with_name(f"{_readable_filename_from_title(title)}.md")
+            target = _unique_path(target)
+            renames.append({"from": str(path), "to": str(target)})
+        if dry_run or not apply:
+            return {"dry_run": True, "renames": renames}
+        for item in renames:
+            source = Path(item["from"])
+            target = Path(item["to"])
+            source.rename(target)
+            self._rewrite_v4_links_after_rename(vault_path, source, target)
+        self.rebuild_v4(vault=vault_path)
+        return {"dry_run": False, "renames": renames}
+
+    def _rewrite_v4_links_after_rename(self, vault: Path, source: Path, target: Path) -> None:
+        old_rel = source.relative_to(vault / "AI Knowledge").with_suffix("")
+        new_rel = target.relative_to(vault / "AI Knowledge").with_suffix("")
+        for path in sorted((vault / "AI Knowledge").glob("**/*.md")):
+            text = path.read_text()
+            updated = text.replace(str(old_rel), str(new_rel))
+            if updated != text:
+                path.write_text(updated)
 
     def _append_v4_log(self, vault: Path, count: int) -> None:
         path = vault / "AI Knowledge" / "wiki" / "log.md"
@@ -1066,6 +1231,18 @@ class LlmWikiApp:
                 "",
                 "## 更新内容",
                 proposal.summary,
+                "",
+                "## 核心定义",
+                proposal.definition or proposal.summary,
+                "",
+                "## 适用场景",
+                proposal.scenarios,
+                "",
+                "## 方法或机制",
+                proposal.mechanism,
+                "",
+                "## 边界与误区",
+                proposal.boundaries,
                 "",
                 "## 选择理由",
                 proposal.rationale or "由 V4 ingest 根据目标页面和内容相似度生成。",
@@ -1276,9 +1453,15 @@ class LlmWikiApp:
                 },
                 {
                     "type": "table",
-                    "name": "Pending Packs",
-                    "filters": {"and": ['type == "capture-pack"', 'review_state == "pending"']},
-                    "order": ["file.name", "review_state", "source_model", "updated"],
+                    "name": "Pending Actions",
+                    "filters": {"and": ['type == "wiki-action"', 'review_state == "pending"']},
+                    "order": ["file.name", "action", "confidence", "updated"],
+                },
+                {
+                    "type": "table",
+                    "name": "Quality Warnings",
+                    "filters": {"and": ['quality_warnings != null']},
+                    "order": ["file.name", "quality_warnings", "review_state", "updated"],
                 },
                 {
                     "type": "table",
@@ -1352,6 +1535,76 @@ def _append_list_item_to_section(body: str, heading: str, item: str) -> str:
 
 def _list_lines(items: list[str]) -> list[str]:
     return [f"- {item}" for item in items] or ["- "]
+
+
+def _section_lines(heading: str, items: list[str], *, empty: str) -> list[str]:
+    lines = [f"## {heading}"]
+    lines.extend(items if items else [empty])
+    lines.append("")
+    return lines
+
+
+def _proposal_quality_warnings(proposal: WikiProposal) -> list[str]:
+    warnings: list[str] = []
+    text = "\n".join(
+        [
+            proposal.summary,
+            proposal.definition,
+            proposal.scenarios,
+            proposal.mechanism,
+            proposal.boundaries,
+        ]
+    ).lower()
+    if "create a new" in text or "create new" in text or "创建一个" in text:
+        warnings.append("meta-instruction")
+    if proposal.action == "create":
+        required = {
+            "definition": proposal.definition or proposal.summary,
+            "scenarios": proposal.scenarios,
+            "mechanism": proposal.mechanism,
+            "boundaries": proposal.boundaries,
+        }
+        for name, value in required.items():
+            if not str(value).strip():
+                warnings.append(f"empty-{name}")
+    if len((proposal.definition or proposal.summary).strip()) < 12:
+        warnings.append("too-short")
+    if proposal.confidence == "low":
+        warnings.append("low-confidence")
+    return warnings
+
+
+def _has_high_risk_warning(warnings: list[str]) -> bool:
+    return any(item in {"meta-instruction", "too-short"} or item.startswith("empty-") for item in warnings)
+
+
+def _is_unreadable_slug(stem: str) -> bool:
+    return bool(re.search(r"(?:^|-)u[0-9a-f]{4}(?:-|$)", stem))
+
+
+def _readable_filename_from_title(title: str) -> str:
+    cleaned = re.sub(r"[\s/_-]+", "-", title.strip())
+    cleaned = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff-]+", "", cleaned)
+    cleaned = re.sub(r"-+", "-", cleaned).strip("-")
+    return cleaned or "note"
+
+
+def _unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    base = path.with_suffix("")
+    suffix = path.suffix
+    index = 2
+    while True:
+        candidate = Path(f"{base}-{index}{suffix}")
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def _updated_sort_key(path: Path) -> tuple[str, str]:
+    metadata, _ = read_markdown(path)
+    return str(metadata.get("updated", "")), path.name
 
 
 def _write_text_if_missing(path: Path, text: str) -> None:

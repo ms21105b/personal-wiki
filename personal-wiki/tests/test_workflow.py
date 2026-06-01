@@ -120,6 +120,10 @@ class FakeV4Extractor(FakeExtractor):
                     action="append",
                     confidence="high",
                     summary="Tool contracts should stay narrow and error messages readable.",
+                    definition="Focused tool contracts make agent behavior easier to inspect.",
+                    scenarios="Designing agent tool APIs.",
+                    mechanism="Keep responsibilities narrow and errors readable.",
+                    boundaries="Do not hide unrelated behavior inside one tool.",
                     rationale="This updates an existing concept.",
                     source_excerpt="narrow and readable",
                 )
@@ -267,6 +271,158 @@ def test_v4_commit_moves_query_source_and_appends_concept(tmp_path: Path) -> Non
     assert "Agent Tool Design Session" in (vault / "AI Knowledge" / "wiki" / "overview.md").read_text()
     assert "Agent Tool Design" in (vault / "AI Knowledge" / "wiki" / "index.md").read_text()
     assert "v4 commit" in (vault / "AI Knowledge" / "wiki" / "log.md").read_text()
+
+
+def test_v5_create_action_builds_structured_page_and_source_backlinks(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+
+    class StructuredV5Extractor(FakeExtractor):
+        def extract_v4_capture(self, raw_text: str, rules: str) -> tuple[QueryNote, list[WikiProposal]]:
+            return (
+                QueryNote(
+                    title="Agent Evaluation Workflow",
+                    one_sentence="Agent evaluation should layer unit, behavior, e2e, and regression checks.",
+                    summary=["Evaluation works best when tests are layered."],
+                    key_takeaways=["Regression cases should come from real failures."],
+                    follow_up_questions=["How should LLM-as-Judge be calibrated?"],
+                    topics=["Agent Evaluation"],
+                    tags=["agent/evaluation"],
+                    source_excerpt="unit, behavior, e2e, and regression checks",
+                ),
+                [
+                    WikiProposal(
+                        type="concept_update",
+                        target_title="Agent Evaluation Pyramid",
+                        action="create",
+                        confidence="high",
+                        summary="A layered testing model for agent systems.",
+                        definition="Agent evaluation pyramid means testing tools, behavior, full workflows, and regressions in separate layers.",
+                        scenarios="Designing reliable AI agent products before release.",
+                        mechanism="Start with deterministic tool tests, then mock behavior tests, then e2e judge checks, then regression suites.",
+                        boundaries="It does not replace product judgment or human review for ambiguous tasks.",
+                        rationale="The source introduces a reusable testing model.",
+                        source_excerpt="unit, behavior, e2e, and regression checks",
+                    )
+                ],
+            )
+
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=StructuredV5Extractor())
+    app.init_v4(vault=vault)
+    app.ingest_v4(vault=vault, raw_text="Agent testing pyramid.", platform="chatgpt", model="gpt-4o")
+
+    result = app.commit_v4(vault=vault, all_notes=True)
+
+    assert result.committed == 2
+    concept = vault / "AI Knowledge" / "wiki" / "concepts" / "agent-evaluation-pyramid.md"
+    meta, body = read_markdown(concept)
+    assert meta["type"] == "concept"
+    assert meta["quality_warnings"] == []
+    assert "Agent evaluation pyramid means" in body
+    assert "Designing reliable AI agent products" in body
+    assert "deterministic tool tests" in body
+    assert "does not replace product judgment" in body
+    source_summary = next((vault / "AI Knowledge" / "wiki" / "sources").glob("*.md"))
+    source_body = source_summary.read_text()
+    assert "[[wiki/queries/agent-evaluation-workflow|Agent Evaluation Workflow]]" in source_body
+    assert "[[wiki/concepts/agent-evaluation-pyramid|Agent Evaluation Pyramid]]" in source_body
+
+
+def test_v5_commit_blocks_high_risk_meta_instruction_action(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+
+    class BadV5Extractor(FakeExtractor):
+        def extract_v4_capture(self, raw_text: str, rules: str) -> tuple[QueryNote, list[WikiProposal]]:
+            return (
+                QueryNote(
+                    title="Bad Agent Page",
+                    one_sentence="This fixture includes a bad proposal.",
+                    summary=["Bad proposal."],
+                    key_takeaways=[],
+                    follow_up_questions=[],
+                    topics=["Agent"],
+                    tags=["agent"],
+                    source_excerpt="Create a new concept page",
+                ),
+                [
+                    WikiProposal(
+                        type="concept_update",
+                        target_title="Bad Agent Page",
+                        action="create",
+                        confidence="high",
+                        summary="Create a new concept page describing the agent testing pyramid.",
+                        definition="Create a new concept page describing the agent testing pyramid.",
+                        scenarios="",
+                        mechanism="",
+                        boundaries="",
+                        rationale="Bad fixture.",
+                        source_excerpt="Create a new concept page",
+                    )
+                ],
+            )
+
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=BadV5Extractor())
+    app.init_v4(vault=vault)
+    app.ingest_v4(vault=vault, raw_text="Bad action.", platform="chatgpt", model="gpt-4o")
+    pending = app.review_v4(vault=vault)
+
+    assert "meta-instruction" in pending[1].quality_warnings
+    with pytest.raises(ValueError, match="quality warnings"):
+        app.commit_v4(vault=vault, all_notes=True)
+    assert not (vault / "AI Knowledge" / "wiki" / "concepts" / "bad-agent-page.md").exists()
+
+
+def test_v5_rebuild_omits_empty_bullets_and_reports_unreadable_slugs(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeExtractor())
+    app.init_v4(vault=vault)
+    unreadable = vault / "AI Knowledge" / "wiki" / "concepts" / "u5de5-u5177.md"
+    write_markdown(
+        unreadable,
+        {
+            "title": "工具",
+            "type": "concept",
+            "review_state": "approved",
+            "updated": "2026-05-31",
+        },
+        "# 工具\n\n## 核心定义\n工具。\n",
+    )
+
+    app.rebuild_v4(vault=vault)
+    health = app.health_v4(vault=vault)
+    plan = app.rebuild_slugs_v4(vault=vault, dry_run=True, apply=False)
+
+    overview = (vault / "AI Knowledge" / "wiki" / "overview.md").read_text()
+    assert "\n- \n" not in overview
+    assert health["unreadable_slugs"] == ["AI Knowledge/wiki/concepts/u5de5-u5177.md"]
+    assert plan["dry_run"] is True
+    assert plan["renames"][0]["from"].endswith("u5de5-u5177.md")
+    assert plan["renames"][0]["to"].endswith("工具.md")
+
+
+def test_v5_slug_apply_renames_file_and_rewrites_links(tmp_path: Path) -> None:
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    app = LlmWikiApp(config_dir=tmp_path / "config", extractor=FakeExtractor())
+    app.init_v4(vault=vault)
+    unreadable = vault / "AI Knowledge" / "wiki" / "concepts" / "u5de5-u5177.md"
+    write_markdown(unreadable, {"title": "工具", "type": "concept", "review_state": "approved"}, "# 工具\n")
+    query = vault / "AI Knowledge" / "wiki" / "queries" / "tool-query.md"
+    write_markdown(
+        query,
+        {"title": "Tool Query", "type": "query-note", "review_state": "approved"},
+        "# Tool Query\n\n- [[wiki/concepts/u5de5-u5177|工具]]\n",
+    )
+
+    result = app.rebuild_slugs_v4(vault=vault, dry_run=False, apply=True)
+
+    renamed = vault / "AI Knowledge" / "wiki" / "concepts" / "工具.md"
+    assert result["dry_run"] is False
+    assert renamed.exists()
+    assert not unreadable.exists()
+    assert "[[wiki/concepts/工具|工具]]" in query.read_text()
 
 
 def test_v4_short_ingest_creates_append_action_for_unique_concept(tmp_path: Path) -> None:

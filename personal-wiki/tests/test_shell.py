@@ -201,6 +201,7 @@ def test_shell_commit_defaults_to_current_session_notes(tmp_path: Path, capsys) 
     assert app.commits == [{"ids": [2, 3], "all_notes": False}]
     assert shell.session_note_paths == []
     output = capsys.readouterr().out
+    assert "LLM-Wiki V5" in output
     assert "确认提交本次 2 条 notes" in output
 
 

@@ -43,7 +43,7 @@ class LlmWikiShell:
         self.session_source_paths: list[Path] = []
 
     def run(self) -> None:
-        self.console.print("LLM-Wiki v2")
+        self.console.print("LLM-Wiki V5")
         if not self._select_vault():
             return
 
