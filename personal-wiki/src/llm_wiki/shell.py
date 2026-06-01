@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
+import termios
 import tempfile
+import tty
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -11,12 +14,13 @@ from rich.table import Table
 
 from llm_wiki.doctor import REQUIRED_DEPENDENCIES, OPTIONAL_DEPENDENCIES, run_doctor
 from llm_wiki.models import PendingNote
-from llm_wiki.vaults import default_vault_roots, discover_vaults
+from llm_wiki.vaults import discover_all_vaults
 from llm_wiki.workflow import LlmWikiApp
 
 
 InputFunc = Callable[[str], str]
 EditorFunc = Callable[[Path], bool]
+VaultSelectorFunc = Callable[[list[Path], int | None], int | None]
 
 
 class LlmWikiShell:
@@ -26,12 +30,14 @@ class LlmWikiShell:
         wiki_app: LlmWikiApp | None = None,
         input_func: InputFunc | None = None,
         editor_func: EditorFunc | None = None,
+        vault_selector: VaultSelectorFunc | None = None,
         temp_dir: Path | None = None,
         console: Console | None = None,
     ) -> None:
         self.wiki_app = wiki_app or LlmWikiApp()
         self.input_func = input_func or input
         self.editor_func = editor_func or _open_editor
+        self.vault_selector = vault_selector
         self.temp_dir = temp_dir
         self.console = console or Console()
         self.current_vault: Path | None = None
@@ -109,6 +115,34 @@ class LlmWikiShell:
         default = self.wiki_app.config.default_vault
         default_index = _default_index(vaults, default)
         self.console.print("请选择知识库：")
+        selected_index = self._choose_vault_index(vaults, default_index)
+        if selected_index is None:
+            return False
+        self.current_vault = vaults[selected_index - 1]
+        self.console.print(f"当前库：{self.current_vault}")
+        return True
+
+    def _vault_options(self) -> list[Path]:
+        options: list[Path] = []
+        if self.wiki_app.config.default_vault is not None:
+            options.append(self.wiki_app.config.default_vault)
+        options.extend(self.wiki_app.config.vaults)
+        options.extend(discover_all_vaults(max_depth=4))
+        return _dedupe_paths(options)
+
+    def _choose_vault_index(self, vaults: list[Path], default_index: int | None) -> int | None:
+        if self.vault_selector is not None:
+            selected = self.vault_selector(vaults, default_index)
+            if selected is not None and 1 <= selected <= len(vaults):
+                return selected
+            return None
+        if _can_use_arrow_selector(self.input_func):
+            selected = self._choose_vault_with_arrows(vaults, default_index)
+            if selected is not None:
+                return selected
+        return self._choose_vault_with_prompt(vaults, default_index)
+
+    def _choose_vault_with_prompt(self, vaults: list[Path], default_index: int | None) -> int | None:
         for index, vault in enumerate(vaults, start=1):
             suffix = " (default)" if index == default_index else ""
             self.console.print(f"{index}. {vault.name}{suffix}")
@@ -117,30 +151,51 @@ class LlmWikiShell:
             try:
                 answer = self.input_func("> ").strip()
             except (EOFError, StopIteration):
-                return False
+                return None
             if not answer and default_index is not None:
-                self.current_vault = vaults[default_index - 1]
-                self.console.print(f"当前库：{self.current_vault}")
-                return True
+                return default_index
             if answer.isdigit() and 1 <= int(answer) <= len(vaults):
-                self.current_vault = vaults[int(answer) - 1]
-                self.console.print(f"当前库：{self.current_vault}")
-                return True
+                return int(answer)
             candidate = Path(answer).expanduser() if answer else None
             if candidate and candidate.exists() and candidate.is_dir():
-                self.current_vault = candidate.resolve()
-                self.console.print(f"当前库：{self.current_vault}")
-                return True
+                normalized = candidate.resolve()
+                if normalized not in vaults:
+                    vaults.append(normalized)
+                return vaults.index(normalized) + 1
             self.console.print("Please choose a listed number or enter an existing Vault path.", style="red")
 
-    def _vault_options(self) -> list[Path]:
-        options: list[Path] = []
-        if self.wiki_app.config.default_vault is not None:
-            options.append(self.wiki_app.config.default_vault)
-        options.extend(self.wiki_app.config.vaults)
-        if not options:
-            options.extend(discover_vaults(default_vault_roots(), max_depth=4))
-        return _dedupe_paths(options)
+    def _choose_vault_with_arrows(self, vaults: list[Path], default_index: int | None) -> int | None:
+        selected = (default_index or 1) - 1
+        self.console.print("使用 ↑/↓ 选择 Vault，Enter 确认，q 取消。")
+        rendered_lines = 0
+
+        def render() -> None:
+            nonlocal rendered_lines
+            if rendered_lines:
+                self.console.print(f"\x1b[{rendered_lines}F\x1b[J", end="")
+            for index, vault in enumerate(vaults):
+                marker = "›" if index == selected else " "
+                suffix = " (default)" if default_index == index + 1 else ""
+                self.console.print(f"{marker} {index + 1}. {vault.name}{suffix}  [dim]{vault}[/dim]")
+            rendered_lines = len(vaults)
+
+        try:
+            with _raw_terminal_mode(sys.stdin):
+                render()
+                while True:
+                    key = _read_menu_key(sys.stdin)
+                    if key in {"q", "cancel"}:
+                        self.console.print()
+                        return None
+                    if key == "enter":
+                        self.console.print()
+                        return selected + 1
+                    new_selected = _move_menu_selection(selected, key, len(vaults))
+                    if new_selected != selected:
+                        selected = new_selected
+                        render()
+        except (OSError, termios.error):
+            return None
 
     def _ingest(self, *, capture_pack: bool = False, merge_short: bool = False) -> None:
         if not self._select_vault():
@@ -425,6 +480,51 @@ def _open_editor(path: Path) -> bool:
     if os.name == "posix":
         return subprocess.run(["open", "-W", "-t", str(path)], check=False).returncode == 0
     return False
+
+
+def _can_use_arrow_selector(input_func: InputFunc) -> bool:
+    return input_func is input and sys.stdin.isatty()
+
+
+class _raw_terminal_mode:
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.fd = stream.fileno()
+        self.previous = None
+
+    def __enter__(self):
+        self.previous = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.previous is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.previous)
+
+
+def _read_menu_key(stream) -> str:
+    char = stream.read(1)
+    if char in {"\r", "\n"}:
+        return "enter"
+    if char in {"q", "Q", "\x03"}:
+        return "cancel"
+    if char == "\x1b":
+        suffix = stream.read(2)
+        if suffix == "[A":
+            return "up"
+        if suffix == "[B":
+            return "down"
+    return char
+
+
+def _move_menu_selection(current: int, key: str, count: int) -> int:
+    if count <= 0:
+        return current
+    if key == "up":
+        return (current - 1) % count
+    if key == "down":
+        return (current + 1) % count
+    return current
 
 
 def _dedupe_paths(paths: Iterable[Path]) -> list[Path]:

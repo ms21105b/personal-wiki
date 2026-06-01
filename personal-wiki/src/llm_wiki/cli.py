@@ -14,7 +14,7 @@ from llm_wiki.doctor import REQUIRED_DEPENDENCIES, OPTIONAL_DEPENDENCIES, run_do
 from llm_wiki.extractor import JsonFileExtractor
 from llm_wiki.providers import get_provider_preset
 from llm_wiki.shell import run_interactive_shell
-from llm_wiki.vaults import default_vault_roots, discover_vaults
+from llm_wiki.vaults import discover_all_vaults, discover_vaults
 from llm_wiki.workflow import LlmWikiApp
 
 app = typer.Typer(
@@ -72,8 +72,7 @@ def vaults(
     max_depth: int = typer.Option(4, help="Maximum directory depth to scan below each root."),
 ) -> None:
     """List discovered Obsidian vault paths without modifying them."""
-    roots = root or default_vault_roots()
-    found = discover_vaults(roots, max_depth=max_depth)
+    found = discover_vaults(root, max_depth=max_depth) if root else discover_all_vaults(max_depth=max_depth)
     if not found:
         typer.echo("No Obsidian vaults found.")
         return

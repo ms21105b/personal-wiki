@@ -4,7 +4,7 @@ from pathlib import Path
 
 from llm_wiki.config import AppConfig, LlmConfig
 from llm_wiki.models import CommitResult, ExtractedNote, IngestResult, PendingNote, QueryNote, V4IngestResult, WikiProposal
-from llm_wiki.shell import LlmWikiShell
+from llm_wiki.shell import LlmWikiShell, _move_menu_selection
 
 
 class FakeWikiApp:
@@ -283,3 +283,48 @@ def test_shell_v4_vault_routes_file_short_and_commit_to_v4(tmp_path: Path) -> No
     assert app.v4_short_texts == ["short update"]
     assert app.ingested_texts == []
     assert app.v4_commits == [{"ids": [1, 2, 3], "all_notes": False}]
+
+
+def test_shell_vault_options_merge_configured_and_discovered_vaults(tmp_path: Path, monkeypatch) -> None:
+    configured = tmp_path / "Configured Vault"
+    discovered = tmp_path / "Discovered Vault"
+    configured.mkdir()
+    (discovered / ".obsidian").mkdir(parents=True)
+    app = FakeWikiApp(configured)
+    monkeypatch.setattr("llm_wiki.shell.discover_all_vaults", lambda max_depth=4: [discovered.resolve()])
+
+    shell = LlmWikiShell(wiki_app=app)
+
+    assert shell._vault_options() == [configured.resolve(), discovered.resolve()]
+
+
+def test_shell_can_select_vault_with_injected_arrow_selector(tmp_path: Path, monkeypatch) -> None:
+    first = tmp_path / "First Vault"
+    second = tmp_path / "Second Vault"
+    first.mkdir()
+    second.mkdir()
+    app = FakeWikiApp(first)
+    app.config = AppConfig(
+        llm=app.config.llm,
+        vaults=[first, second],
+        default_vault=first,
+    )
+    monkeypatch.setattr("llm_wiki.shell.discover_all_vaults", lambda max_depth=4: [])
+    selected: list[tuple[list[Path], int | None]] = []
+
+    def selector(vaults: list[Path], default_index: int | None) -> int | None:
+        selected.append((vaults, default_index))
+        return 2
+
+    shell = LlmWikiShell(wiki_app=app, vault_selector=selector)
+
+    assert shell._select_vault() is True
+    assert shell.current_vault == second.resolve()
+    assert selected == [([first.resolve(), second.resolve()], 1)]
+
+
+def test_move_menu_selection_wraps_for_arrow_keys() -> None:
+    assert _move_menu_selection(0, "down", 3) == 1
+    assert _move_menu_selection(2, "down", 3) == 0
+    assert _move_menu_selection(0, "up", 3) == 2
+    assert _move_menu_selection(1, "enter", 3) == 1
